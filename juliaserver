@@ -29,6 +29,7 @@ COMMANDS:
                 -a/--attach       attach to session after sending script
                 --no-color        strip ANSI color codes from output
         Extra args after flags are passed to the script via Julia's ARGS.
+        Exits 3 if Julia is not running in the session (crashed, exited, never started).
 
     print [TARGET] [LINES] [--no-color]
         Show output from the last command. Detects errors and shows stacktraces.
@@ -39,7 +40,8 @@ COMMANDS:
 
     wait [TARGET] [--timeout SECS]
         Block until a running command finishes (polls for julia> prompt).
-        Returns exit code 1 on timeout.
+        Exit codes: 0=idle, 1=timeout or no such session, 3=Julia is not running in the
+        session (it crashed or exited, so no julia> prompt will ever appear).
 
     attach [TARGET]
         Attach to the session's tmux terminal. Detach with Ctrl+b d.
@@ -156,9 +158,30 @@ _is_session_idle() {
     return 1  # running — cursor is below the prompt
 }
 
+_julia_gone() {
+    # Returns 0 if Julia has exited in the session: the pane is back at a shell and the cursor
+    # is not on a julia> prompt. Waiting for a prompt would then never end. A command Julia
+    # runs (e.g. via `run`) stays in Julia's process group, so tmux still reports julia.
+    local session_name="$1"
+    local cmd
+    cmd=$(tmux display-message -t "$session_name" -p '#{pane_current_command}' 2>/dev/null) || return 0
+    case "${cmd#-}" in
+        bash|zsh|sh|fish|dash|ksh|tcsh|csh) ! _is_session_idle "$session_name" ;;
+        *) return 1 ;;
+    esac
+}
+
+_report_julia_gone() {
+    local session_name="$1"
+    echo "Error: Julia is not running in session '$session_name'; it crashed or exited."
+    echo "Last lines of the session:"
+    tmux capture-pane -t "$session_name" -p -S -40 2>/dev/null | grep -v '^$' | tail -15 | sed 's/^/    /'
+    echo "Relaunch with: juliaserver launch <project>"
+}
+
 _wait_for_idle() {
     # Poll until the session is idle or timeout is reached.
-    # Returns 0 on idle, 1 on timeout.
+    # Returns 0 on idle, 1 on timeout, 3 if Julia has exited in the session.
     local session_name="$1"
     local timeout="${2:-0}"  # 0 = no timeout
     local poll_interval=0.5
@@ -170,6 +193,9 @@ _wait_for_idle() {
     while true; do
         if _is_session_idle "$session_name"; then
             return 0
+        fi
+        if _julia_gone "$session_name"; then
+            return 3
         fi
 
         sleep "$poll_interval"
@@ -224,7 +250,13 @@ cmd_launch() {
     echo "Starting Julia session '$session_name' for: $proj_desc"
 
     # Create new tmux session with bash, then start Julia from within it
-    tmux new-session -d -s "$session_name"
+    # Start in the caller's directory. Without this the shell inherits the tmux server's
+    # directory and global PWD, which may be a since-deleted directory (e.g. a removed git
+    # worktree); Julia then dies at startup on pwd(). -c alone is not enough: the server's
+    # global PWD still wins in zsh, so set PWD and cd explicitly too.
+    local launch_dir
+    launch_dir=$(pwd)
+    tmux new-session -d -s "$session_name" -c "$launch_dir" -e "PWD=$launch_dir"
 
     # Store the original project path for later retrieval
     if [[ -n "$project" ]]; then
@@ -248,13 +280,17 @@ cmd_launch() {
 
     # Start Julia with appropriate project setting
     if [[ -z "$project" ]]; then
-        tmux send-keys -t "$session_name" 'julia -t auto' C-m
+        tmux send-keys -t "$session_name" "cd \"$launch_dir\" && julia -t auto" C-m
     else
-        tmux send-keys -t "$session_name" "julia --project=\"$project\" -t auto" C-m
+        tmux send-keys -t "$session_name" "cd \"$launch_dir\" && julia --project=\"$project\" -t auto" C-m
     fi
 
     # Wait for Julia to start
     sleep 3
+    if _julia_gone "$session_name"; then
+        _report_julia_gone "$session_name"
+        return 3
+    fi
 
     # Load Revise if available (silently skip if not installed)
     tmux send-keys -t "$session_name" 'if Base.find_package("Revise") !== nothing; using Revise; end' C-m
@@ -344,6 +380,11 @@ cmd_run() {
         return 1
     fi
 
+    if _julia_gone "$session_name"; then
+        _report_julia_gone "$session_name"
+        return 3
+    fi
+
     # Convert to absolute path if relative
     if [[ "$script" != /* ]]; then
         script="$(pwd)/$script"
@@ -399,8 +440,11 @@ cmd_run() {
         # Capture and display output only if --output flag was provided
         if [[ $show_output -eq 1 ]]; then
             # Wait for command to finish
-            if ! _wait_for_idle "$session_name" 0; then
-                echo "Warning: timed out waiting for command to finish"
+            local status=0
+            _wait_for_idle "$session_name" 0 || status=$?
+            if [[ $status -eq 3 ]]; then
+                _report_julia_gone "$session_name"
+                return 3
             fi
 
             # Capture output using cmd_print logic
@@ -599,13 +643,23 @@ cmd_wait() {
     fi
 
     # Wait for completion
-    if _wait_for_idle "$session_name" "$timeout"; then
-        echo "Command completed."
-        return 0
-    else
-        echo "Timeout: command still running after ${timeout}s."
-        return 1
-    fi
+    # `|| status=$?`: under `set -e` a bare non-zero return would end the script silently.
+    local status=0
+    _wait_for_idle "$session_name" "$timeout" || status=$?
+    case $status in
+        0)
+            echo "Command completed."
+            return 0
+            ;;
+        3)
+            _report_julia_gone "$session_name"
+            return 3
+            ;;
+        *)
+            echo "Timeout: command still running after ${timeout}s."
+            return 1
+            ;;
+    esac
 }
 
 cmd_list() {
