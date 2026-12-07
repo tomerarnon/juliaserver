@@ -141,6 +141,142 @@ test_wait_nonexistent_session() {
 }
 
 # ============================================================================
+# Tests for: Julia exiting (the pane falls back to a shell with no julia> prompt)
+# ============================================================================
+
+set_prompt() {
+    tmux send-keys -t "$TEST_SESSION" "export PS1='$1'" C-m
+    sleep 0.3
+    tmux send-keys -t "$TEST_SESSION" 'clear' C-m
+    sleep 0.3
+}
+
+test_wait_julia_exits_midwait() {
+    echo "TEST: wait returns 3 when Julia exits while it waits"
+    # A busy command, after which the prompt is no longer julia>: as when Julia crashes or
+    # exits and the shell takes the pane back. Before the fix, wait polled forever.
+    tmux send-keys -t "$TEST_SESSION" "sleep 2; PS1='$ '" C-m
+    sleep 0.3
+
+    local start end elapsed output
+    start=$(date +%s)
+    output=$($JLS wait "$TEST_SESSION" --timeout 10 2>&1)
+    local rc=$?
+    end=$(date +%s)
+    elapsed=$((end - start))
+
+    assert_exit_code "exit code is 3" 3 "$rc"
+    assert_le "returned soon after the exit, not at the timeout" "$elapsed" 5
+    assert_output_contains "says Julia is not running" "not running" "$output"
+    set_prompt 'julia> '
+}
+
+test_wait_julia_already_gone() {
+    echo "TEST: wait returns 3 at once when Julia has already exited"
+    set_prompt '$ '
+    local start end elapsed output
+    start=$(date +%s)
+    output=$($JLS wait "$TEST_SESSION" --timeout 10 2>&1)
+    local rc=$?
+    end=$(date +%s)
+    elapsed=$((end - start))
+
+    assert_exit_code "exit code is 3" 3 "$rc"
+    assert_le "returned at once" "$elapsed" 2
+    assert_output_contains "shows the session's last lines" "Last lines" "$output"
+    set_prompt 'julia> '
+}
+
+test_run_julia_gone() {
+    echo "TEST: run returns 3 and sends nothing when Julia has exited"
+    set_prompt '$ '
+    local script="/tmp/test_wait_gone_$$.jl"
+    echo 'println("should not run")' > "$script"
+    local output
+    # run takes the session's short name (julia_<name> → <name>) as its target.
+    output=$($JLS run "${TEST_SESSION#julia_}" "$script" -o 2>&1)
+    local rc=$?
+    local pane
+    pane=$(tmux capture-pane -t "$TEST_SESSION" -p)
+
+    assert_exit_code "exit code is 3" 3 "$rc"
+    assert_output_contains "says Julia is not running" "not running" "$output"
+    if [[ "$pane" == *include* ]]; then
+        echo "  FAIL: the include command was sent to the shell"
+        FAIL=$((FAIL + 1))
+        ERRORS="$ERRORS\n  - run sent the script to a session without Julia"
+    else
+        echo "  PASS: nothing was sent to the shell"
+        PASS=$((PASS + 1))
+    fi
+    rm -f "$script"
+    set_prompt 'julia> '
+}
+
+test_wait_error_exit() {
+    echo "TEST: wait returns 2 when the last command's output has a Julia ERROR: line"
+    tmux send-keys -t "$TEST_SESSION" 'echo "ERROR: UndefVarError: x not defined"' C-m
+    sleep 0.5
+    local output
+    output=$($JLS wait "$TEST_SESSION" --timeout 5 2>&1)
+    local rc=$?
+    assert_exit_code "exit code is 2" 2 "$rc"
+    assert_output_contains "says the output has an error" "ERROR: line" "$output"
+
+    echo "TEST: wait returns 0 again once a later command succeeds"
+    tmux send-keys -t "$TEST_SESSION" 'echo "an earlier ERROR: is not at line start"' C-m
+    sleep 0.5
+    output=$($JLS wait "$TEST_SESSION" --timeout 5 2>&1)
+    rc=$?
+    assert_exit_code "exit code is 0" 0 "$rc"
+    set_prompt 'julia> '
+}
+
+test_run_timeout() {
+    echo "TEST: run --await --timeout gives up and returns 1 while the command runs on"
+    local script="/tmp/test_wait_timeout_$$.jl"
+    echo 'println("unused")' > "$script"
+    # Keep the session busy, so the sent script cannot finish before the timeout.
+    tmux send-keys -t "$TEST_SESSION" 'sleep 4' C-m
+    sleep 0.3
+    local start end elapsed output
+    start=$(date +%s)
+    output=$($JLS run "${TEST_SESSION#julia_}" "$script" --await --timeout 1 2>&1)
+    local rc=$?
+    end=$(date +%s)
+    elapsed=$((end - start))
+    assert_exit_code "exit code is 1" 1 "$rc"
+    assert_le "returned at the timeout, not when the command ended" "$elapsed" 3
+    assert_output_contains "says it timed out" "Timeout" "$output"
+
+    echo "TEST: run accepts --timeout=SECS"
+    start=$(date +%s)
+    output=$($JLS run "${TEST_SESSION#julia_}" "$script" -o --timeout=1 2>&1)
+    rc=$?
+    end=$(date +%s)
+    elapsed=$((end - start))
+    assert_exit_code "exit code is 1" 1 "$rc"
+    assert_le "returned at the timeout" "$elapsed" 3
+
+    # Let the busy command and the queued input finish before the next test.
+    $JLS wait "$TEST_SESSION" --timeout 10 >/dev/null 2>&1
+    rm -f "$script"
+    set_prompt 'julia> '
+}
+
+test_run_timeout_needs_value() {
+    echo "TEST: run --timeout without a value is an error"
+    local script="/tmp/test_wait_novalue_$$.jl"
+    echo 'println("unused")' > "$script"
+    local output
+    output=$($JLS run "${TEST_SESSION#julia_}" "$script" -o --timeout 2>&1)
+    local rc=$?
+    assert_exit_code "exit code is 1" 1 "$rc"
+    assert_output_contains "says a value is needed" "requires a value" "$output"
+    rm -f "$script"
+}
+
+# ============================================================================
 # Tests for: jls run -o (waits for completion)
 # ============================================================================
 
@@ -173,6 +309,18 @@ echo ""
 test_wait_timeout
 echo ""
 test_wait_nonexistent_session
+echo ""
+test_wait_julia_exits_midwait
+echo ""
+test_wait_julia_already_gone
+echo ""
+test_run_julia_gone
+echo ""
+test_wait_error_exit
+echo ""
+test_run_timeout
+echo ""
+test_run_timeout_needs_value
 echo ""
 test_run_output_waits
 
