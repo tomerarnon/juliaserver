@@ -180,6 +180,7 @@ test_script_error() {
     assert_eq "exit code is 2" 2 "$rc"
     assert_contains "shows the error" "DomainError" "$out"
     assert_contains "points at the script" "err.jl:2" "$out"
+    assert_not_contains "no warnings while printing the error" "WARNING" "$out"
 }
 
 test_concurrent_callers() {

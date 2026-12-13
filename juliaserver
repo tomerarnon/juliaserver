@@ -266,7 +266,7 @@ _last_output_has_error() {
 #     jls_server.jl   the wrapper, loaded into Julia at launch
 #     ready           Julia's PID, written by the wrapper once the REPL accepts input
 #     seq, last       request counter, and the id of the last request
-#     lock/           held while a caller types a request into the pane
+#     lockfile        flock'ed while a caller types a request into the pane
 #     runs/<id>.*     one request: .req .src .args .sent (from the CLI),
 #                     .started .out .status (from Julia; .status is written last)
 
@@ -417,7 +417,7 @@ function run(id::AbstractString)
             "ok"
         catch
             stack = current_exceptions()
-            show_error(pipe.in, stack, kind)
+            Base.invokelatest(show_error, pipe.in, stack, kind)
             any(e -> (e.exception isa LoadError ? e.exception.error : e.exception) isa InterruptException, stack) ?
                 "interrupted" : "error"
         end
@@ -453,41 +453,44 @@ _julia_pid() {
     echo "$pid"
 }
 
-_JLS_HELD_LOCK=""
+_JLS_HELD_LOCK=0
+
+# The lock is a kernel flock on file descriptor 9, open on the session's lock file. The kernel
+# drops it when the holder exits, however it exits, so there are no stale locks to take over.
+# flock(1) does this on Linux; macOS has no flock(1), so perl's flock is used there.
+_flock_fd9() {
+    # _flock_fd9 try|release
+    if command -v flock >/dev/null 2>&1; then
+        if [[ "$1" == try ]]; then flock -n 9; else flock -u 9; fi
+    else
+        perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2;
+            exit(flock($f, $ARGV[0] eq "try" ? LOCK_EX | LOCK_NB : LOCK_UN) ? 0 : 1)' "$1"
+    fi
+}
 
 _unlock() {
-    if [[ -n "$_JLS_HELD_LOCK" ]]; then
-        rm -rf "$_JLS_HELD_LOCK"
-        _JLS_HELD_LOCK=""
+    if [[ $_JLS_HELD_LOCK -eq 1 ]]; then
+        _flock_fd9 release || true
+        exec 9>&-
+        _JLS_HELD_LOCK=0
     fi
 }
 
 _lock() {
-    # Take the session's lock (an atomic mkdir; macOS has no flock). A lock whose holder
-    # died is taken over. Returns 1 if the deadline passes first.
-    local lockdir
-    lockdir="$(_state_dir "$1")/lock"
+    # Take the session's lock. Returns 1 if the deadline passes first.
+    local dir
+    dir=$(_state_dir "$1")
     local deadline="$2"
-    mkdir -p "$(dirname "$lockdir")"
-    while ! mkdir "$lockdir" 2>/dev/null; do
-        local holder
-        holder=$(cat "$lockdir/pid" 2>/dev/null || true)
-        if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
-            rm -rf "$lockdir"
-            continue
+    mkdir -p "$dir"
+    exec 9>>"$dir/lockfile"
+    while ! _flock_fd9 try; do
+        if _deadline_passed "$deadline"; then
+            exec 9>&-
+            return 1
         fi
-        # A holder killed between mkdir and writing its PID leaves an empty lock behind.
-        if [[ -z "$holder" ]] && [[ -n "$(find "$lockdir" -maxdepth 0 -mmin +1 2>/dev/null)" ]]; then
-            rm -rf "$lockdir"
-            continue
-        fi
-        _deadline_passed "$deadline" && return 1
         sleep 0.1
     done
-    echo $$ > "$lockdir/pid"
-    _JLS_HELD_LOCK="$lockdir"
-    trap _unlock EXIT
-    trap '_unlock; exit 130' INT TERM
+    _JLS_HELD_LOCK=1
 }
 
 _ensure_julia_mode() {
