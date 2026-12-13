@@ -1,4 +1,4 @@
-.PHONY: install install-bin install-completion uninstall uninstall-bin uninstall-completion test test-wait help
+.PHONY: install-skill install install-bin install-completion uninstall uninstall-bin uninstall-completion test test-wait test-julia test-all help
 
 PREFIX ?= $(HOME)/.local
 BINDIR = $(PREFIX)/bin
@@ -13,7 +13,11 @@ help:
 	@echo "  make uninstall              Remove juliaserver and shell completion"
 	@echo "  make uninstall-bin          Remove only the juliaserver binary"
 	@echo "  make uninstall-completion   Remove shell completion"
+	@echo "  make install-skill          Install the agent skill for Claude Code and Codex"
 	@echo "  make test                   Run basic tests"
+	@echo "  make test-wait              Run tmux tests with a fake REPL (no Julia needed)"
+	@echo "  make test-julia             Run tests against a real Julia session"
+	@echo "  make test-all               Run all of the above"
 	@echo "  make help                   Show this help"
 	@echo ""
 	@echo "Installation directory can be changed with PREFIX:"
@@ -88,6 +92,12 @@ uninstall-completion:
 	@rm -f $(HOME)/.zsh/completions/_jls
 	@echo "✓ Completion removed successfully!"
 
+# One SKILL.md serves both agents: Claude Code reads ~/.claude/skills, Codex ~/.codex/skills.
+install-skill:
+	@for d in $(HOME)/.claude/skills/juliaserver $(HOME)/.codex/skills/juliaserver; do \
+		mkdir -p $$d && cp skills/juliaserver/SKILL.md $$d/SKILL.md && echo "✓ Installed $$d/SKILL.md"; \
+	done
+
 test:
 	@echo "Running basic tests..."
 	@./juliaserver help > /dev/null && echo "✓ Help command works"
@@ -99,3 +109,9 @@ test:
 test-wait:
 	@echo "Running wait integration tests..."
 	@./test_wait.sh
+
+test-julia:
+	@echo "Running Julia integration tests..."
+	@./test_julia.sh
+
+test-all: test test-wait test-julia

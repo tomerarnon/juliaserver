@@ -12,7 +12,7 @@ cd juliaserver
 make install    # installs to ~/.local/bin, sets up jls alias and tab completion
 ```
 
-Requires **tmux** and **Julia** (1.6+). Install Revise.jl for auto-reloading: `julia -e 'using Pkg; Pkg.add("Revise")'`
+Requires **tmux** and **Julia** (1.10+). Install Revise.jl for auto-reloading: `julia -e 'using Pkg; Pkg.add("Revise")'`
 
 `make install` creates `jls` as an alias for `juliaserver`. All examples below use `jls`.
 
@@ -22,12 +22,13 @@ Requires **tmux** and **Julia** (1.6+). Install Revise.jl for auto-reloading: `j
 cd ~/projects/myproject
 jls launch .                      # start a session for this project
 
+jls eval . 'sum(1:10)'            # evaluate code, print the value
 jls run . script.jl -o            # run a script, show output
 # edit script.jl... changes auto-reload via Revise!
 jls run . script.jl -o            # run again instantly
 
 jls print                         # check output from last command
-jls send . 'x = 42'              # run Julia code directly
+jls send . 'x = 42'               # run code without waiting
 jls attach .                      # drop into the REPL interactively
                                   # Ctrl+b d to detach (session keeps running)
 jls kill .                        # done for the day
@@ -64,6 +65,19 @@ jls print analysis
 jls kill server
 ```
 
+#### `eval`
+
+Evaluate Julia code in `Main`, wait for it, and print its output and value the way the REPL does. Pass the code as one argument, or on stdin for multi-line code.
+
+```bash
+jls eval . 'sum(1:10)'            # prints 55
+jls eval . 'x = 42;'              # trailing ; hides the value
+jls eval . --timeout 60 <<'JL'
+using Statistics
+mean(rand(100))
+JL
+```
+
 #### `run`
 
 Run a script in an existing session. Scripts run in an isolated module by default to prevent namespace pollution.
@@ -78,7 +92,8 @@ jls run . script.jl arg1 arg2     # pass arguments via ARGS
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--output` | `-o` | Capture and display output after execution |
+| `--output`, `--await` | `-o` | Wait for the script and print its output |
+| `--timeout SECS` | | With `-o`, give up waiting after SECS (the script keeps running) |
 | `--run-in-main` | `-m` | Run in Main namespace instead of isolated module |
 | `--attach` | `-a` | Attach to session after sending the script |
 | `--no-color` | | Strip ANSI color codes from output |
@@ -89,21 +104,21 @@ jls run . script.jl arg1 arg2     # pass arguments via ARGS
 
 #### `print`
 
-View output from the last command. Automatically detects errors and shows the full stacktrace.
+View the complete output of the last `eval`, `run` or `send`, including any error and its stacktrace.
 
 ```bash
 jls print                         # output from last command
-jls print 50                      # last 50 lines
+jls print 50                      # last 50 lines of the terminal
 jls print . --no-color > log.txt  # save to file
 ```
 
 #### `send`
 
-Send Julia code or an interrupt signal directly to a session (runs in Main, not isolated).
+Send Julia code to run in Main without waiting for it, or send Ctrl+C. Collect the result later with `wait` and `print`. Code that starts with `]`, `;` or `?` (Pkg, shell and help modes), or any code with `--raw`, is typed into the REPL as keystrokes instead.
 
 ```bash
 jls send . 'using Plots'          # load a package
-jls send . 'println(x)'          # inspect a variable
+jls send . ']st'                  # Pkg mode
 jls send . interrupt              # Ctrl+C to stop running code
 ```
 
@@ -121,13 +136,26 @@ This is useful when you need to interact with the REPL directly — explore data
 
 #### `wait`
 
-Block until a running command finishes. Useful for scripting.
+Block until the last `eval`, `run` or `send` finishes. Useful for scripting.
 
 ```bash
 jls wait .                        # wait indefinitely
 jls wait . --timeout 30           # wait up to 30s (exit 1 on timeout)
 jls run . script.jl && jls wait . && jls print .
 ```
+
+#### Exit codes
+
+`eval`, `run -o`/`--await` and `wait` exit with:
+
+| Code | Meaning |
+|------|---------|
+| 0 | The code finished without throwing |
+| 1 | Timeout (the code keeps running in the session), or a usage error |
+| 2 | The code threw an error or was interrupted |
+| 3 | Julia is not running in the session (it crashed or exited) |
+
+Several callers (terminals, scripts, coding agents) can use one session at once. Their requests queue in the REPL, and each gets only its own output.
 
 ### Session Management
 
@@ -137,6 +165,14 @@ jls run . script.jl && jls wait . && jls print .
 | `jls info` | Show details (project, uptime, memory, PIDs) |
 | `jls kill .` | Kill a session |
 | `jls killall` | Kill all Julia sessions |
+
+## Coding agents
+
+`skills/juliaserver/SKILL.md` tells coding agents (Claude Code and Codex) to run Julia through `jls`, and how to read its exit codes. Install it for both with:
+
+```bash
+make install-skill                # copies it to ~/.claude/skills and ~/.codex/skills
+```
 
 ## Tips
 
@@ -170,11 +206,11 @@ Named sessions (`--name`) replace the deterministic name entirely — the projec
 
 ### Architecture
 
-1. **`launch`** creates a tmux session, starts Julia with `--project`, loads Revise.jl
-2. **`run`** sends `include()` to the session (wrapped in a module for isolation by default)
-3. **`send`** sends Julia code or Ctrl+C to the tmux pane
-4. **`print`** captures output via `tmux capture-pane`
-5. **`wait`** polls for the `julia>` prompt
+1. **`launch`** creates a tmux session and starts Julia with `--project` and a small wrapper module (`JLSServer`, preloaded with `julia -L`) that loads Revise.jl. It returns once the REPL is ready.
+2. **`eval`**, **`run`** and **`send`** write the request to files in a per-session state directory (under `$TMPDIR`, or `$JLS_STATE_DIR`), then type one short line, `JLSServer.run("r12")`, into the REPL. A per-session lock keeps two callers from typing at once.
+3. The wrapper runs the request and copies its stdout and stderr to a file and to the terminal. It writes a status file (`ok`, `error` or `interrupted`) last; that file is the end marker.
+4. **`wait`** waits for the status file, and **`print`** prints the output file, so output is complete and exact however long it is.
+5. You can still `attach` to the same REPL, and `send interrupt` still sends Ctrl+C. A session started by an older version gets the wrapper on first use.
 
 ## Troubleshooting
 
