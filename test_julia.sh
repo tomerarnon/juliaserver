@@ -36,6 +36,20 @@ assert_le() {
     if [[ "$actual" -le "$max" ]]; then pass "$desc ($actual <= $max)"; else fail "$desc ($actual > $max)"; fi
 }
 
+dump_state() {
+    # Show the session's request files and terminal, to debug a failure.
+    local dir="$JLS_STATE_DIR/juliaserver-$UID/$SESSION"
+    [[ -d "$JLS_STATE_DIR" ]] && dir=$(find "$JLS_STATE_DIR" -maxdepth 2 -name "$SESSION" | head -1)
+    echo "  --- state: $dir"
+    local f
+    for f in "$dir"/runs/*.req; do
+        local b="${f%.req}"
+        echo "  $(basename "$b"): src=[$(tr '\n' ' ' < "$b.src" | cut -c1-60)] status=$(cat "$b.status" 2>/dev/null) sent=$(cat "$b.sent" 2>/dev/null) started=$([[ -f $b.started ]] && echo y)"
+    done
+    echo "  --- pane:"
+    tmux capture-pane -t "$SESSION" -p -J -S -60 | grep -v '^$' | tail -40 | sed 's/^/  | /'
+}
+
 cleanup() {
     tmux kill-session -t "$SESSION" 2>/dev/null || true
     tmux kill-session -t "julia_${NAME}_legacy" 2>/dev/null || true
@@ -183,6 +197,10 @@ test_concurrent_callers() {
         assert_eq "caller $k has no other caller's lines" 0 "$others"
         assert_eq "caller $k ends with its value" "$k" "$(echo "$out" | tail -1)"
     done
+    if [[ $FAIL -gt 0 ]]; then
+        for k in 1 2 3 4; do echo "  --- caller $k output:"; sed 's/^/  | /' "$WORK/conc$k.txt"; done
+        dump_state
+    fi
 }
 
 test_timeout_then_wait() {

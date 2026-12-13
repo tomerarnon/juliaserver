@@ -23,7 +23,14 @@ setup() {
     sleep 0.5
     # Clear to get a clean pane
     tmux send-keys -t "$TEST_SESSION" 'clear' C-m
-    sleep 0.3
+    # Wait until the cursor sits on the fake prompt (slow CI machines need more than 0.3s).
+    local i
+    for i in $(seq 1 50); do
+        local y
+        y=$(tmux display-message -t "$TEST_SESSION" -p '#{cursor_y}')
+        tmux capture-pane -t "$TEST_SESSION" -p -S "$y" -E "$y" | grep -q '^julia>' && break
+        sleep 0.1
+    done
 }
 
 teardown() {
