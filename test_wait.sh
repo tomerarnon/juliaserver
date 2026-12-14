@@ -341,9 +341,10 @@ test_lock_timeout() {
     # The holder's own child must not inherit the lock's descriptor (9>&-), or the child keeps
     # the lock after the holder dies. jls's own children while it holds the lock (tmux,
     # cat, a 0.1s sleep) live for milliseconds.
-    JLS_STATE_DIR="$state" bash -c 'source "$1"; _lock s 0; sleep 4 9>&-' _ "$JLS" &
+    JLS_STATE_DIR="$state" bash -c 'source "$1"; _lock s 0; touch "$2"; sleep 4 9>&-' _ "$JLS" "$state/held" &
     local holder=$!
-    sleep 0.5
+    local i
+    for i in $(seq 1 100); do [[ -f "$state/held" ]] && break; sleep 0.05; done
     local start=$SECONDS rc=0
     JLS_STATE_DIR="$state" bash -c 'source "$1"; _lock s "$(_deadline_for 1)"' _ "$JLS" || rc=$?
     assert_exit_code "exit code is 1" 1 "$rc"
