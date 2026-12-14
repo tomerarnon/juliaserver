@@ -1580,7 +1580,7 @@ cmd_info() {
     local session_index=0
     
     for session_name in "${sessions_to_show[@]}"; do
-        ((session_index++))
+        session_index=$((session_index + 1))  # not ((i++)): it returns 1 at 0, which set -e treats as failure in bash 4.1+
         # Get session metadata from tmux
         local session_info=$(tmux list-sessions -F "#{session_name}:#{session_created}:#{session_windows}:#{session_attached}" 2>/dev/null | grep "^${session_name}:")
         
