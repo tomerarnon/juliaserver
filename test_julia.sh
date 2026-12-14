@@ -57,6 +57,89 @@ cleanup() {
 }
 trap cleanup EXIT
 
+
+test_repl_modes() {
+    echo "TEST: a request still runs when the REPL was left in help?> or shell> mode"
+    local key out rc
+    for key in '?' ';'; do
+        tmux send-keys -t "$SESSION" -l "$key"
+        sleep 0.5
+        out=$("$JLS" eval "$NAME" '3 + 3' --timeout 20 2>&1); rc=$?
+        assert_eq "after '$key': exit code is 0" 0 "$rc"
+        assert_eq "after '$key': output" "6" "$out"
+    done
+}
+
+test_revise() {
+    echo "TEST: Revise picks up an edited source file between requests"
+    if [[ "$("$JLS" eval "$NAME" 'isdefined(Main, :Revise)' 2>&1)" != true ]]; then
+        echo "  SKIP: Revise.jl is not installed"
+        return
+    fi
+    local pkg="$WORK/RevTest"
+    mkdir -p "$pkg/src"
+    printf 'name = "RevTest"\nuuid = "4c1b1a5e-1f2a-4b1e-9b8e-0a1b2c3d4e5f"\nversion = "0.1.0"\n' > "$pkg/Project.toml"
+    printf 'module RevTest\nanswer() = 1\nend\n' > "$pkg/src/RevTest.jl"
+    local out
+    # The first load prints a precompilation note before the value.
+    out=$("$JLS" eval "$NAME" "pushfirst!(LOAD_PATH, \"$WORK\"); using RevTest; RevTest.answer()" --timeout 120 2>&1)
+    assert_eq "first version" "1" "$(echo "$out" | tail -1)"
+    sleep 1.1  # file systems with 1s mtime resolution
+    printf 'module RevTest\nanswer() = 2\nend\n' > "$pkg/src/RevTest.jl"
+    sleep 0.5
+    out=$("$JLS" eval "$NAME" 'RevTest.answer()' --timeout 30 2>&1)
+    assert_eq "edited version, no restart" "2" "$out"
+}
+
+test_gui_display_wins() {
+    echo "TEST: a display pushed by a package (e.g. a plot window) still gets the value"
+    local marker="$WORK/gui_shown"
+    local out rc
+    out=$("$JLS" eval "$NAME" "struct FakeFig end
+struct FakeGUI <: AbstractDisplay end
+Base.display(::FakeGUI, ::FakeFig) = (write(\"$marker\", \"shown\"); nothing)
+pushdisplay(FakeGUI());" 2>&1)
+    out=$("$JLS" eval "$NAME" 'FakeFig()' 2>&1); rc=$?
+    assert_eq "exit code is 0" 0 "$rc"
+    assert_eq "the package display showed it" "shown" "$(cat "$marker" 2>/dev/null)"
+    assert_eq "nothing was printed as text" "" "$out"
+    out=$("$JLS" eval "$NAME" '[1, 2]' 2>&1)
+    assert_contains "values the package cannot show are still printed" "2-element Vector{Int64}" "$out"
+    "$JLS" eval "$NAME" 'popdisplay(); nothing' > /dev/null 2>&1
+}
+
+test_session_commands() {
+    echo "TEST: list, info and print N"
+    local out
+    out=$("$JLS" list 2>&1)
+    assert_contains "list shows the session" "$SESSION" "$out"
+    out=$("$JLS" info "$NAME" 2>&1)
+    assert_contains "info shows the session" "Session: $SESSION" "$out"
+    assert_contains "info says idle" "Status: idle" "$out"
+    assert_contains "info finds the Julia process" "Processes: 1" "$out"
+    "$JLS" send "$NAME" 'sleep(3)' > /dev/null 2>&1
+    sleep 0.5
+    out=$("$JLS" info "$NAME" 2>&1)
+    assert_contains "info says busy while a request runs" "Status: busy (r" "$out"
+    "$JLS" wait "$NAME" --timeout 20 > /dev/null 2>&1
+    out=$("$JLS" print "$NAME" 5 2>&1)
+    assert_contains "print N shows the terminal" "julia>" "$out"
+}
+
+test_kill() {
+    echo "TEST: kill ends the session and removes its state; killall reports none left"
+    local dir
+    dir=$(find "$JLS_STATE_DIR" -maxdepth 2 -name "$SESSION" | head -1)
+    local out rc
+    out=$("$JLS" kill "$NAME" 2>&1); rc=$?
+    assert_eq "exit code is 0" 0 "$rc"
+    if tmux has-session -t "$SESSION" 2>/dev/null; then fail "the tmux session is gone"; else pass "the tmux session is gone"; fi
+    if [[ -n "$dir" && ! -d "$dir" ]]; then pass "the state directory is removed"; else fail "the state directory is removed ($dir)"; fi
+    out=$("$JLS" eval "$NAME" '1' 2>&1); rc=$?
+    assert_eq "eval on a killed session exits 1" 1 "$rc"
+    assert_contains "and says it is not running" "not running" "$out"
+}
+
 # ============================================================================
 
 test_launch() {
@@ -271,15 +354,104 @@ test_julia_exit() {
     assert_eq "next eval exits 3" 3 "$rc"
 }
 
+
+test_repl_modes() {
+    echo "TEST: a request still runs when the REPL was left in help?> or shell> mode"
+    local key out rc
+    for key in '?' ';'; do
+        tmux send-keys -t "$SESSION" -l "$key"
+        sleep 0.5
+        out=$("$JLS" eval "$NAME" '3 + 3' --timeout 20 2>&1); rc=$?
+        assert_eq "after '$key': exit code is 0" 0 "$rc"
+        assert_eq "after '$key': output" "6" "$out"
+    done
+}
+
+test_revise() {
+    echo "TEST: Revise picks up an edited source file between requests"
+    if [[ "$("$JLS" eval "$NAME" 'isdefined(Main, :Revise)' 2>&1)" != true ]]; then
+        echo "  SKIP: Revise.jl is not installed"
+        return
+    fi
+    local pkg="$WORK/RevTest"
+    mkdir -p "$pkg/src"
+    printf 'name = "RevTest"\nuuid = "4c1b1a5e-1f2a-4b1e-9b8e-0a1b2c3d4e5f"\nversion = "0.1.0"\n' > "$pkg/Project.toml"
+    printf 'module RevTest\nanswer() = 1\nend\n' > "$pkg/src/RevTest.jl"
+    local out
+    # The first load prints a precompilation note before the value.
+    out=$("$JLS" eval "$NAME" "pushfirst!(LOAD_PATH, \"$WORK\"); using RevTest; RevTest.answer()" --timeout 120 2>&1)
+    assert_eq "first version" "1" "$(echo "$out" | tail -1)"
+    sleep 1.1  # file systems with 1s mtime resolution
+    printf 'module RevTest\nanswer() = 2\nend\n' > "$pkg/src/RevTest.jl"
+    sleep 0.5
+    out=$("$JLS" eval "$NAME" 'RevTest.answer()' --timeout 30 2>&1)
+    assert_eq "edited version, no restart" "2" "$out"
+}
+
+test_gui_display_wins() {
+    echo "TEST: a display pushed by a package (e.g. a plot window) still gets the value"
+    local marker="$WORK/gui_shown"
+    local out rc
+    out=$("$JLS" eval "$NAME" "struct FakeFig end
+struct FakeGUI <: AbstractDisplay end
+Base.display(::FakeGUI, ::FakeFig) = (write(\"$marker\", \"shown\"); nothing)
+pushdisplay(FakeGUI());" 2>&1)
+    out=$("$JLS" eval "$NAME" 'FakeFig()' 2>&1); rc=$?
+    assert_eq "exit code is 0" 0 "$rc"
+    assert_eq "the package display showed it" "shown" "$(cat "$marker" 2>/dev/null)"
+    assert_eq "nothing was printed as text" "" "$out"
+    out=$("$JLS" eval "$NAME" '[1, 2]' 2>&1)
+    assert_contains "values the package cannot show are still printed" "2-element Vector{Int64}" "$out"
+    "$JLS" eval "$NAME" 'popdisplay(); nothing' > /dev/null 2>&1
+}
+
+test_session_commands() {
+    echo "TEST: list, info and print N"
+    local out
+    out=$("$JLS" list 2>&1)
+    assert_contains "list shows the session" "$SESSION" "$out"
+    out=$("$JLS" info "$NAME" 2>&1)
+    assert_contains "info shows the session" "Session: $SESSION" "$out"
+    assert_contains "info says idle" "Status: idle" "$out"
+    assert_contains "info finds the Julia process" "Processes: 1" "$out"
+    "$JLS" send "$NAME" 'sleep(3)' > /dev/null 2>&1
+    sleep 0.5
+    out=$("$JLS" info "$NAME" 2>&1)
+    assert_contains "info says busy while a request runs" "Status: busy (r" "$out"
+    "$JLS" wait "$NAME" --timeout 20 > /dev/null 2>&1
+    out=$("$JLS" print "$NAME" 5 2>&1)
+    assert_contains "print N shows the terminal" "julia>" "$out"
+}
+
+test_kill() {
+    echo "TEST: kill ends the session and removes its state; killall reports none left"
+    local dir
+    dir=$(find "$JLS_STATE_DIR" -maxdepth 2 -name "$SESSION" | head -1)
+    local out rc
+    out=$("$JLS" kill "$NAME" 2>&1); rc=$?
+    assert_eq "exit code is 0" 0 "$rc"
+    if tmux has-session -t "$SESSION" 2>/dev/null; then fail "the tmux session is gone"; else pass "the tmux session is gone"; fi
+    if [[ -n "$dir" && ! -d "$dir" ]]; then pass "the state directory is removed"; else fail "the state directory is removed ($dir)"; fi
+    out=$("$JLS" eval "$NAME" '1' 2>&1); rc=$?
+    assert_eq "eval on a killed session exits 1" 1 "$rc"
+    assert_contains "and says it is not running" "not running" "$out"
+}
+
 # ============================================================================
 
 test_launch
 for t in test_eval_value test_eval_stdin test_eval_error test_logging_and_display test_long_output \
          test_run_module_and_args test_script_path_with_quote test_script_error test_concurrent_callers \
-         test_timeout_then_wait test_send_queues test_interrupt test_legacy_session test_julia_exit; do
+         test_timeout_then_wait test_send_queues test_interrupt test_repl_modes test_revise \
+         test_gui_display_wins test_session_commands test_legacy_session test_julia_exit; do
     echo ""
     $t
 done
+
+# A second session, to test kill after the first one has exited.
+echo ""
+"$JLS" launch --name "$NAME" --timeout 300 < /dev/null > /dev/null 2>&1
+test_kill
 
 echo ""
 echo "========================================"

@@ -985,7 +985,13 @@ cmd_eval() {
             --timeout=*) timeout="${1#--timeout=}" ;;
             *)
                 if [[ $have_code -eq 1 ]]; then
-                    echo "Error: eval takes one CODE argument; quote the code, or pass it on stdin."
+                    if [[ -z "$project$session_name" ]]; then
+                        # Two arguments, and the first is no session: likely a typo or a
+                        # session that has stopped.
+                        echo "Error: Julia session '$code' is not running (see: juliaserver list)"
+                    else
+                        echo "Error: eval takes one CODE argument; quote the code, or pass it on stdin."
+                    fi
                     return 1
                 fi
                 code="$1"
