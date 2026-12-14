@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-VERSION="1.2.1"
+VERSION="2.0.0"
 
 # ==============================================================================
 # Julia + Tmux Session Management CLI
@@ -18,34 +18,36 @@ TARGET can be: . (current dir), @env, a path, or a named session label.
 If omitted, the global session is used.
 
 COMMANDS:
-    launch [PROJECT] [--name|-n NAME]
-        Start a Julia REPL session in tmux. Loads Revise.jl for auto-reloading.
+    launch [PROJECT] [--name|-n NAME] [--timeout SECS]
+        Start a Julia REPL session in tmux and wait until it is ready (default
+        timeout 600s). Loads Revise.jl for auto-reloading.
         --name/-n creates a named session (e.g. --name analysis → julia_analysis).
+
+    eval [TARGET] [CODE|-] [--timeout SECS] [--no-color]
+        Evaluate Julia code in Main, wait for it, and print its output and value,
+        like the REPL. With no CODE (or -), the code is read from stdin.
 
     run [TARGET] <SCRIPT> [FLAGS] [ARGS...]
         Run a script in an existing session (isolated module by default).
-        FLAGS:  -o/--output       capture and display output (waits for completion)
+        FLAGS:  -o/--output       wait for completion and print the output
                 --await           alias for -o/--output
                 --timeout SECS    when waiting (-o/--await), give up after SECS
                 -m/--run-in-main  run in Main namespace instead of isolated module
                 -a/--attach       attach to session after sending script
                 --no-color        strip ANSI color codes from output
         Extra args after flags are passed to the script via Julia's ARGS.
-        Exit codes: 0=success, 1=timeout or other error, 2=the script's output has a Julia
-        ERROR: line (only with -o/--await), 3=Julia is not running in the session.
 
     print [TARGET] [LINES] [--no-color]
-        Show output from the last command. Detects errors and shows stacktraces.
-        LINES: show last N lines instead of output since last command.
+        Show the complete output of the last eval/run/send. With LINES, show the
+        last LINES lines of the terminal instead.
 
-    send [TARGET] <CODE|interrupt>
-        Send Julia code or Ctrl+C to a session. Runs in Main (not isolated).
+    send [TARGET] <CODE|interrupt> [--raw]
+        Send Julia code to run in Main without waiting (see its output with print
+        or wait), or Ctrl+C. Code starting with ] ; or ? (Pkg, shell, help mode),
+        or any code with --raw, is typed into the REPL as keystrokes.
 
     wait [TARGET] [--timeout SECS]
-        Block until a running command finishes (polls for julia> prompt).
-        Exit codes: 0=idle, 1=timeout or no such session, 2=idle but the last command's
-        output has a Julia ERROR: line, 3=Julia is not running in the session (it crashed
-        or exited, so no julia> prompt will ever appear).
+        Block until the last eval/run/send finishes.
 
     attach [TARGET]
         Attach to the session's tmux terminal. Detach with Ctrl+b d.
@@ -55,18 +57,26 @@ COMMANDS:
     kill        Kill a session
     killall     Kill all Julia sessions
 
+EXIT CODES (eval, run -o/--await, wait):
+    0  success
+    1  timeout (the code keeps running in the session), or a usage error
+    2  the Julia code threw an error or was interrupted
+    3  Julia is not running in the session (it crashed or exited)
+
 EXAMPLES:
     jls launch .                          # start session for current project
     jls launch . --name analysis          # named session "julia_analysis"
-    jls run . script.jl -o                # run script, show output
-    jls run . script.jl --await --timeout 600   # wait at most 600s; exit 2 on a Julia ERROR
-    jls run analysis script.jl            # run in named session
+    jls eval . 'sum(1:10)'                # evaluate code, print the value
+    jls eval . <<'JL'                     # multi-line code from stdin
+    using Statistics
+    mean([1, 2, 3])
+    JL
+    jls run . script.jl --await --timeout 600   # wait at most 600s; exit 2 on error
+    jls run analysis script.jl            # run in named session, don't wait
     jls run . script.jl -m arg1 arg2      # run in Main with arguments
-    jls print                             # check last command's output
-    jls send . 'using Plots'              # load a package
+    jls print                             # last command's output
     jls send . interrupt                  # Ctrl+C
     jls attach .                          # interactive REPL access
-    jls wait . && jls print .             # wait then show output
     jls list                              # see all sessions
     jls kill analysis                     # kill named session
 
@@ -78,6 +88,9 @@ SESSION NAMING:
 
 Named sessions let you run multiple sessions for the same project.
 After launch, use the label directly: jls run analysis script.jl
+
+Several callers (agents, terminals) can use one session at once: requests are
+queued and each gets its own output.
 
 For more information, see: https://github.com/tomerarnon/juliaserver
 
@@ -91,6 +104,15 @@ show_version() {
 # ==============================================================================
 # Helper Functions
 # ==============================================================================
+
+_short_hash() {
+    # First 4 hex digits of the MD5 of $1 (md5 on macOS, md5sum on Linux).
+    if command -v md5 >/dev/null 2>&1; then
+        printf '%s' "$1" | md5 | cut -c1-4
+    else
+        printf '%s' "$1" | md5sum | cut -c1-4
+    fi
+}
 
 _julia_session_name_from_project() {
     local project="$1"
@@ -116,10 +138,7 @@ _julia_session_name_from_project() {
     # Sanitize basename (replace spaces/special chars with underscores)
     basename=$(echo "$basename" | tr ' -' '_' | tr -cd '[:alnum:]_')
 
-    # Generate short hash for uniqueness
-    local hash=$(echo -n "$full_path" | md5 | cut -c1-4)
-
-    echo "julia_${basename}_${hash}"
+    echo "julia_${basename}_$(_short_hash "$full_path")"
 }
 
 _resolve_session_name() {
@@ -139,28 +158,20 @@ _resolve_session_name() {
     fi
 }
 
+_cursor_line() {
+    # The text of the line the cursor is on, without ANSI codes.
+    local session_name="$1"
+    local cursor_y
+    cursor_y=$(tmux display-message -t "$session_name" -p '#{cursor_y}')
+    tmux capture-pane -t "$session_name" -p -S "$cursor_y" -E "$cursor_y" | sed 's/\x1b\[[0-9;]*m//g'
+}
+
 _is_session_idle() {
     # Check if the Julia REPL is idle by examining the line at the cursor position.
     # When idle, the cursor sits on a "julia>" prompt line.
     # When a command is running, the cursor is below the prompt (on output or blank line).
     # Returns 0 if idle, 1 if a command is running.
-    local session_name="$1"
-
-    local cursor_y
-    cursor_y=$(tmux display-message -t "$session_name" -p '#{cursor_y}')
-
-    # Capture just the line at the cursor position
-    local cursor_line
-    cursor_line=$(tmux capture-pane -t "$session_name" -p -S "$cursor_y" -E "$cursor_y")
-
-    # Strip ANSI codes for matching
-    cursor_line=$(echo "$cursor_line" | sed 's/\x1b\[[0-9;]*m//g')
-
-    if [[ "$cursor_line" == julia\>* ]]; then
-        return 0  # idle — cursor is on a prompt line
-    fi
-
-    return 1  # running — cursor is below the prompt
+    [[ "$(_cursor_line "$1")" == julia\>* ]]
 }
 
 _julia_gone() {
@@ -180,21 +191,49 @@ _report_julia_gone() {
     local session_name="$1"
     echo "Error: Julia is not running in session '$session_name'; it crashed or exited."
     echo "Last lines of the session:"
-    tmux capture-pane -t "$session_name" -p -S -40 2>/dev/null | grep -v '^$' | tail -15 | sed 's/^/    /'
+    tmux capture-pane -t "$session_name" -p -J -S -40 2>/dev/null | grep -v '^$' | tail -15 | sed 's/^/    /'
     echo "Relaunch with: juliaserver launch <project>"
 }
 
+# --- Deadlines -----------------------------------------------------------------
+# A deadline is a value of bash's SECONDS counter, or 0 for none. Whole seconds are
+# enough here, and SECONDS needs no subprocess (unlike date) and no bc.
+
+_valid_timeout() {
+    [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]]
+}
+
+_deadline_for() {
+    # Deadline for a timeout in seconds (decimals round up); 0 means no timeout.
+    local timeout="$1"
+    local whole="${timeout%%.*}"
+    [[ -z "$whole" ]] && whole=0
+    if [[ "$timeout" == *.* ]] && [[ "${timeout#*.}" =~ [1-9] ]]; then
+        whole=$((whole + 1))
+    fi
+    if [[ $whole -eq 0 ]] && [[ "$timeout" != *.* ]]; then
+        echo 0
+    else
+        # +1: SECONDS counts whole seconds, so this waits at least the full timeout.
+        echo $((SECONDS + whole + 1))
+    fi
+}
+
+_deadline_passed() {
+    [[ "$1" -ne 0 ]] && [[ $SECONDS -ge "$1" ]]
+}
+
 _wait_for_idle() {
-    # Poll until the session is idle or timeout is reached.
+    # Poll until the julia> prompt is back. Used for code typed into the pane directly
+    # (send --raw, or by hand); eval/run/send report completion through files instead.
     # Returns 0 on idle, 1 on timeout, 3 if Julia has exited in the session.
     local session_name="$1"
-    local timeout="${2:-0}"  # 0 = no timeout
-    local poll_interval=0.5
+    local deadline
+    deadline=$(_deadline_for "${2:-0}")
 
     # Brief initial delay so a just-sent command has time to start executing
     sleep 0.2
 
-    local elapsed=0
     while true; do
         if _is_session_idle "$session_name"; then
             return 0
@@ -202,23 +241,18 @@ _wait_for_idle() {
         if _julia_gone "$session_name"; then
             return 3
         fi
-
-        sleep "$poll_interval"
-        elapsed=$(echo "$elapsed + $poll_interval + 0" | bc)
-
-        if [[ "$timeout" != "0" ]] && (( $(echo "$elapsed >= $timeout" | bc -l) )); then
-            return 1
-        fi
+        _deadline_passed "$deadline" && return 1
+        sleep 0.5
     done
 }
 
 _last_output_has_error() {
     # Returns 0 if the output between the last two julia> prompts has a line that starts
     # with "ERROR:", which is how the REPL shows an uncaught exception. Returns 1 if not,
-    # or if there are fewer than two prompts.
+    # or if there are fewer than two prompts. Only for code typed into the pane directly.
     local session_name="$1"
     local captured
-    captured=$(tmux capture-pane -t "$session_name" -p -S - 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g') || return 1
+    captured=$(tmux capture-pane -t "$session_name" -p -J -S - 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g') || return 1
     local prompt_lines=($(echo "$captured" | grep -n "^julia>" | cut -d: -f1))
     local n=${#prompt_lines[@]}
     [[ $n -lt 2 ]] && return 1
@@ -227,14 +261,466 @@ _last_output_has_error() {
     echo "$captured" | sed -n "$((start + 1)),$((end - 1))p" | grep -q "^ERROR:"
 }
 
+# --- Session state ---------------------------------------------------------------
+# Each session has a state directory, shared with the Julia wrapper (JLSServer):
+#     jls_server.jl   the wrapper, loaded into Julia at launch
+#     ready           Julia's PID, written by the wrapper once the REPL accepts input
+#     seq, last       request counter, and the id of the last request
+#     lockfile        flock'ed while a caller types a request into the pane
+#     runs/<id>.*     one request: .req .src .args .sent (from the CLI),
+#                     .started .out .status (from Julia; .status is written last)
+
+_state_dir() {
+    local root="${JLS_STATE_DIR:-${TMPDIR:-/tmp}}"
+    echo "${root%/}/juliaserver-$UID/$1"
+}
+
+_write_wrapper() {
+    # Write the Julia side of juliaserver into the state directory $1.
+    local dir="$1"
+    mkdir -p "$dir/runs"
+    cat > "$dir/jls_server.jl" << 'JLS_JULIA'
+# juliaserver session wrapper, written by the juliaserver CLI. Each request is one short
+# line typed into the REPL, JLSServer.run("<id>"), which reads the request from files and
+# writes the output and an end marker (the .status file) back. See _state_dir in the CLI.
+module JLSServer
+
+import REPL
+
+const STATE_DIR = Ref("")
+const WRAPPER_FILE = @__FILE__
+
+# A text display placed just above the REPL's display while a request runs, so display(x)
+# and eval's REPL-style value are captured. Displays that packages push later (Makie,
+# Plots windows) sit above it and still take precedence.
+struct CaptureDisplay <: AbstractDisplay
+    io::IO
+end
+Base.display(d::CaptureDisplay, M::MIME"text/plain", x) = (show(d.io, M, x); println(d.io); nothing)
+Base.display(d::CaptureDisplay, x) = display(d, MIME"text/plain"(), x)
+Base.displayable(::CaptureDisplay, ::MIME"text/plain") = true
+
+function atomic_write(path::AbstractString, content::AbstractString)
+    tmp = path * ".tmp"
+    write(tmp, content)
+    mv(tmp, path; force = true)
+end
+
+function init(state_dir::AbstractString)
+    STATE_DIR[] = state_dir
+    mkpath(joinpath(state_dir, "runs"))
+    if Base.find_package("Revise") !== nothing && !isdefined(Main, :Revise)
+        try
+            Core.eval(Main, :(using Revise))
+        catch err
+            @warn "juliaserver: could not load Revise" exception = err
+        end
+    end
+    # Signal readiness once the REPL backend exists, i.e. typed requests will be read.
+    @async begin
+        for _ in 1:3000
+            isdefined(Base, :active_repl_backend) && Base.active_repl_backend !== nothing && break
+            sleep(0.1)
+        end
+        atomic_write(joinpath(state_dir, "ready"), string(getpid()))
+    end
+    nothing
+end
+
+# Show an error as the REPL does: frames end at the user's top-level code, and eval's code
+# is not reported as a LoadError of the "file" it was evaluated from.
+function show_error(io::IO, stack, kind::AbstractString)
+    for (i, (exc, bt)) in enumerate(stack)
+        if kind == "eval" && exc isa LoadError && exc.file == "jls eval"
+            exc = exc.error
+        end
+        frames = stacktrace(bt)
+        # Keep frames up to the user's top-level code; drop eval/include machinery below it.
+        top = findfirst(fr -> fr.func === Symbol("top-level scope"), frames)
+        machinery = findfirst(fr -> String(fr.file) == WRAPPER_FILE ||
+                                    (fr.func === :eval && endswith(String(fr.file), "boot.jl")) ||
+                                    fr.func in (:include_string, :_include, :include), frames)
+        if top !== nothing && (machinery === nothing || top < machinery)
+            frames = frames[1:top]
+        elseif machinery !== nothing
+            frames = frames[1:machinery-1]
+        end
+        print(io, i == 1 ? "ERROR: " : "\ncaused by: ")
+        showerror(io, exc, frames)
+        println(io)
+    end
+end
+
+function evaluate(kind::String, ns::String, src::String, args::Vector{String})
+    empty!(ARGS)
+    append!(ARGS, args)
+    if kind == "script" && ns == "module"
+        m = Module(:JLSClientModule)
+        Core.eval(m, :(include(path::AbstractString) = Base.include($m, path)))
+        Core.eval(m, :(include(mapexpr::Function, path::AbstractString) = Base.include(mapexpr, $m, path)))
+        # A plain global, not a const module binding, so the next run can replace it
+        # without a "replacing module" warning. Inspect results with JLSClientModule.x.
+        Core.eval(Main, :(global JLSClientModule = $m))
+        Base.include(m, src)
+        return nothing
+    elseif kind == "script"
+        return Base.include(Main, src)
+    else
+        val = include_string(Main, src, "jls eval")
+        return REPL.ends_with_semicolon(src) ? nothing : val
+    end
+end
+
+function run(id::AbstractString)
+    base = joinpath(STATE_DIR[], "runs", id)
+    tty, tty_err = stdout, stderr
+    status = "interrupted"  # what the finally block records if we never get further
+    t0 = time()
+    out = open(base * ".out", "w")
+    pipe = Pipe()
+    reader = nothing
+    capture = nothing
+    displays = Base.Multimedia.displays
+    try
+        touch(base * ".started")
+        Base.link_pipe!(pipe; reader_supports_async = true, writer_supports_async = true)
+        # Copy everything written to stdout/stderr into the .out file and the pane.
+        reader = Threads.@spawn try
+            while !eof(pipe.out)
+                data = readavailable(pipe.out)
+                write(out, data)
+                flush(out)
+                write(tty, data)
+            end
+        catch err
+            write(tty, "juliaserver: output copy failed: $err\n")
+        end
+        redirect_stdout(pipe.in)
+        redirect_stderr(pipe.in)
+        capture = CaptureDisplay(IOContext(pipe.in, :limit => true, :module => Main))
+        idx = findlast(d -> d isa REPL.REPLDisplay, displays)
+        insert!(displays, idx === nothing ? length(displays) + 1 : idx + 1, capture)
+
+        kind = ""
+        status = try
+            req = readlines(base * ".req")
+            kind = req[1]
+            ns = req[2]
+            src = read(base * ".src", String)
+            argsfile = base * ".args"
+            args = isfile(argsfile) ? String.(split(read(argsfile, String), '\0'; keepempty = false)) : String[]
+            label = kind == "script" ? "include(\"$src\") in " * (ns == "module" ? "JLSClientModule" : "Main") :
+                    "eval: " * first(split(strip(src), '\n'))
+            printstyled(tty, "[jls $id] ", label, "\n"; color = :light_black)
+            val = Base.invokelatest(evaluate, kind, ns, src, args)
+            val === nothing || Base.invokelatest(display, val)
+            "ok"
+        catch
+            stack = current_exceptions()
+            Base.invokelatest(show_error, pipe.in, stack, kind)
+            any(e -> (e.exception isa LoadError ? e.exception.error : e.exception) isa InterruptException, stack) ?
+                "interrupted" : "error"
+        end
+    finally
+        capture === nothing || filter!(d -> d !== capture, displays)
+        redirect_stdout(tty)
+        redirect_stderr(tty_err)
+        close(pipe.in)
+        reader === nothing || wait(reader)
+        close(out)
+        printstyled(tty, "[jls $id] ", status, " (", round(time() - t0; digits = 2), " s)\n";
+                    color = status == "ok" ? :light_black : :red)
+        atomic_write(base * ".status", status)
+    end
+    nothing
+end
+
+end # module JLSServer
+JLS_JULIA
+    # The state directory never holds a double quote or backslash (it is built from
+    # TMPDIR and a sanitized session name), so a plain Julia string literal is safe.
+    printf 'JLSServer.init("%s")\n' "$dir" >> "$dir/jls_server.jl"
+}
+
+_julia_pid() {
+    # Print the PID of the session's Julia if the wrapper is loaded and that Julia is alive.
+    local ready
+    ready="$(_state_dir "$1")/ready"
+    [[ -f "$ready" ]] || return 1
+    local pid
+    pid=$(cat "$ready" 2>/dev/null)
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+    echo "$pid"
+}
+
+_JLS_HELD_LOCK=0
+
+# The lock is a kernel flock on file descriptor 9, open on the session's lock file. The kernel
+# drops it when the holder exits, however it exits, so there are no stale locks to take over.
+# flock(1) does this on Linux; macOS has no flock(1), so perl's flock is used there.
+_flock_fd9() {
+    # _flock_fd9 try|release
+    if command -v flock >/dev/null 2>&1; then
+        if [[ "$1" == try ]]; then flock -n 9; else flock -u 9; fi
+    else
+        perl -MFcntl=:flock -e 'open(my $f, ">&=", 9) or exit 2;
+            exit(flock($f, $ARGV[0] eq "try" ? LOCK_EX | LOCK_NB : LOCK_UN) ? 0 : 1)' "$1"
+    fi
+}
+
+_unlock() {
+    if [[ $_JLS_HELD_LOCK -eq 1 ]]; then
+        _flock_fd9 release || true
+        exec 9>&-
+        _JLS_HELD_LOCK=0
+    fi
+}
+
+_lock() {
+    # Take the session's lock. Returns 1 if the deadline passes first.
+    local dir
+    dir=$(_state_dir "$1")
+    local deadline="$2"
+    mkdir -p "$dir"
+    exec 9>>"$dir/lockfile"
+    while ! _flock_fd9 try; do
+        if _deadline_passed "$deadline"; then
+            exec 9>&-
+            return 1
+        fi
+        sleep 0.1
+    done
+    _JLS_HELD_LOCK=1
+}
+
+_ensure_julia_mode() {
+    # If the REPL sits at an empty pkg>, help?> or shell> prompt, go back to julia>.
+    local line
+    line=$(_cursor_line "$1")
+    if [[ "$line" =~ (pkg|help\?|shell)\>\ *$ ]]; then
+        tmux send-keys -t "$1" BSpace
+        sleep 0.2
+    fi
+}
+
+_ensure_wrapper() {
+    # Make sure the session's Julia has the wrapper loaded. A session started by an older
+    # juliaserver, or a Julia restarted by hand in the pane, gets it typed in.
+    # Returns 0 when ready, 1 on timeout, 3 if Julia is not running.
+    local session_name="$1"
+    local deadline="$2"
+    _julia_pid "$session_name" >/dev/null && return 0
+
+    local dir
+    dir=$(_state_dir "$session_name")
+    rm -rf "$dir/runs" "$dir/ready" "$dir/last"
+    _write_wrapper "$dir"
+
+    while ! _is_session_idle "$session_name"; do
+        _julia_gone "$session_name" && return 3
+        _deadline_passed "$deadline" && return 1
+        _ensure_julia_mode "$session_name"
+        sleep 0.2
+    done
+    tmux send-keys -t "$session_name" -l "include(\"$dir/jls_server.jl\")"
+    tmux send-keys -t "$session_name" Enter
+
+    while ! _julia_pid "$session_name" >/dev/null; do
+        _julia_gone "$session_name" && return 3
+        _deadline_passed "$deadline" && return 1
+        sleep 0.1
+    done
+}
+
+_submit() {
+    # Send one request to the session: _submit SESSION DEADLINE KIND NS SRC [ARGS...]
+    # KIND is script or eval, NS is module or main, SRC is a script path or code.
+    # Sets _JLS_RUN_ID. Returns 0 once the request is typed in, 1 on timeout, 3 if Julia
+    # is not running. Requests queue in the REPL's input, so this does not wait for
+    # earlier ones; the lock only keeps callers from typing over each other.
+    local session_name="$1" deadline="$2" kind="$3" ns="$4" src="$5"
+    shift 5
+
+    if ! _lock "$session_name" "$deadline"; then
+        echo "Timeout: another juliaserver call is holding session '$session_name'." >&2
+        return 1
+    fi
+    local status=0
+    _ensure_wrapper "$session_name" "$deadline" || status=$?
+    if [[ $status -ne 0 ]]; then
+        _unlock
+        if [[ $status -eq 1 ]]; then
+            echo "Timeout: session '$session_name' is busy or still starting; nothing was sent." >&2
+        fi
+        return $status
+    fi
+
+    local dir seq id
+    dir=$(_state_dir "$session_name")
+    seq=$(cat "$dir/seq" 2>/dev/null || echo 0)
+    seq=$((seq + 1))
+    echo "$seq" > "$dir/seq"
+    id="r$seq"
+    rm -f "$dir/runs/r$((seq - 100))."*  # keep the last 100 requests
+    local base="$dir/runs/$id"
+    printf '%s\n%s\n' "$kind" "$ns" > "$base.req"
+    printf '%s' "$src" > "$base.src"
+    if [[ $# -gt 0 ]]; then
+        printf '%s\0' "$@" > "$base.args"
+    fi
+    date +%s > "$base.sent"
+    echo "$id" > "$dir/last"
+
+    _ensure_julia_mode "$session_name"
+    tmux send-keys -t "$session_name" -l "JLSServer.run(\"$id\")"
+    tmux send-keys -t "$session_name" Enter
+    _unlock
+    _JLS_RUN_ID="$id"
+}
+
+_run_lost() {
+    # A request whose keystrokes never reached Julia (say, typed while the pane was in
+    # another mode) would never finish. Call it lost if it has not started 5s after it was
+    # sent and the REPL sits at an empty julia> prompt twice in a row.
+    local session_name="$1" id="$2"
+    local base
+    base="$(_state_dir "$session_name")/runs/$id"
+    [[ -f "$base.started" || -f "$base.status" ]] && return 1
+    local sent
+    sent=$(cat "$base.sent" 2>/dev/null || echo 0)
+    [[ $(( $(date +%s) - sent )) -ge 5 ]] || return 1
+    [[ "$(_cursor_line "$session_name")" =~ ^julia\>\ *$ ]] || return 1
+    sleep 1
+    [[ -f "$base.started" ]] && return 1
+    [[ "$(_cursor_line "$session_name")" =~ ^julia\>\ *$ ]] || return 1
+    echo lost > "$base.status"
+}
+
+_wait_run() {
+    # Wait for request ID to finish. Returns 0 when done, 1 on timeout, 3 if Julia exited.
+    local session_name="$1" id="$2" deadline="$3"
+    local status_file
+    status_file="$(_state_dir "$session_name")/runs/$id.status"
+    local n=0
+    while [[ ! -f "$status_file" ]]; do
+        if (( n % 10 == 9 )); then
+            if ! _julia_pid "$session_name" >/dev/null; then
+                [[ -f "$status_file" ]] && break
+                return 3
+            fi
+            _run_lost "$session_name" "$id" && break
+        fi
+        _deadline_passed "$deadline" && return 1
+        sleep 0.1
+        n=$((n + 1))
+    done
+    return 0
+}
+
+_last_run_id() {
+    cat "$(_state_dir "$1")/last" 2>/dev/null
+}
+
+_show_run_output() {
+    # Print the output of request ID: colors kept only for a terminal without --no-color.
+    local session_name="$1" id="$2" no_color="${3:-0}"
+    local out
+    out="$(_state_dir "$session_name")/runs/$id.out"
+    [[ -f "$out" ]] || return 0
+    if [[ $no_color -eq 1 ]] || [[ ! -t 1 ]]; then
+        sed 's/\x1b\[[0-9;]*m//g' "$out"
+    else
+        cat "$out"
+    fi
+}
+
+_run_exit_code() {
+    # Exit code for a finished request: 0 ok, 2 error or interrupted, 1 lost.
+    local status
+    status=$(cat "$(_state_dir "$1")/runs/$2.status" 2>/dev/null || echo "")
+    case "$status" in
+        ok) return 0 ;;
+        error|interrupted) return 2 ;;
+        *) return 1 ;;
+    esac
+}
+
+_finish_run() {
+    # Wait for request ID, print its output, and return the CLI's exit code for it.
+    local session_name="$1" id="$2" deadline="$3" no_color="$4" timeout="$5"
+    local status=0
+    _wait_run "$session_name" "$id" "$deadline" || status=$?
+    case $status in
+        1)
+            _show_run_output "$session_name" "$id" "$no_color"
+            echo "Timeout: $id still running after ${timeout}s. It keeps running; see 'jls wait', 'jls print', or stop it with 'jls send interrupt'." >&2
+            return 1
+            ;;
+        3)
+            _show_run_output "$session_name" "$id" "$no_color"
+            _report_julia_gone "$session_name" >&2
+            return 3
+            ;;
+    esac
+    _show_run_output "$session_name" "$id" "$no_color"
+    local rc=0
+    _run_exit_code "$session_name" "$id" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        echo "[jls $id] $(cat "$(_state_dir "$session_name")/runs/$id.status")" >&2
+    fi
+    return $rc
+}
+
+_require_session() {
+    local session_name="$1" project="$2"
+    if ! tmux has-session -t "$session_name" 2>/dev/null; then
+        echo "Error: Julia session '$session_name' is not running"
+        if [[ -z "$project" ]]; then
+            echo "Start it first with: juliaserver launch"
+        else
+            echo "Start it first with: juliaserver launch $project"
+        fi
+        return 1
+    fi
+}
+
+_submit_or_report() {
+    # _submit with the CLI's messages for a timeout or a dead Julia.
+    local session_name="$1"
+    local status=0
+    _submit "$@" || status=$?
+    case $status in
+        0) return 0 ;;
+        3) _report_julia_gone "$session_name"; return 3 ;;
+        *) return $status ;;
+    esac
+}
+
 # ==============================================================================
 # Commands
 # ==============================================================================
 
 cmd_launch() {
-    local project="${1:-}"
+    local project=""
     local label="${_JLS_SESSION_LABEL:-}"
+    local timeout=600
     local session_name
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --timeout)
+                if [[ -z "${2:-}" ]] || ! _valid_timeout "$2"; then
+                    echo "Error: --timeout requires a value in seconds"
+                    return 1
+                fi
+                timeout="$2"
+                shift
+                ;;
+            --timeout=*) timeout="${1#--timeout=}" ;;
+            *) [[ -z "$project" ]] && project="$1" ;;
+        esac
+        shift
+    done
     local proj_desc="${project:-global environment}"
 
     if [[ -n "$label" ]]; then
@@ -252,10 +738,15 @@ cmd_launch() {
     # Check if session already exists
     if tmux has-session -t "$session_name" 2>/dev/null; then
         echo "A Julia session '$session_name' is already running for: $proj_desc"
+        if [[ ! -t 0 ]]; then
+            echo "Kill it first with: juliaserver kill ${project:-$session_name}"
+            return 1
+        fi
         echo "1) Kill and relaunch"
         echo "2) Cancel"
         echo -n "Choose an option (1 or 2): "
-        read choice
+        local choice=""
+        read choice || true
 
         if [[ "$choice" == "1" ]]; then
             echo "Killing existing session '$session_name'..."
@@ -269,14 +760,24 @@ cmd_launch() {
 
     echo "Starting Julia session '$session_name' for: $proj_desc"
 
-    # Create new tmux session with bash, then start Julia from within it
+    local state_dir
+    state_dir=$(_state_dir "$session_name")
+    rm -rf "$state_dir"
+    _write_wrapper "$state_dir"
+
     # Start in the caller's directory. Without this the shell inherits the tmux server's
     # directory and global PWD, which may be a since-deleted directory (e.g. a removed git
     # worktree); Julia then dies at startup on pwd(). -c alone is not enough: the server's
     # global PWD still wins in zsh, so set PWD and cd explicitly too.
+    # The pane is 250 columns wide with 100000 lines of history, so attach and print
+    # show long lines and long logs intact. history-limit only applies to windows created
+    # after it is set, so the session's first window is replaced by a second one.
     local launch_dir
     launch_dir=$(pwd)
-    tmux new-session -d -s "$session_name" -c "$launch_dir" -e "PWD=$launch_dir"
+    tmux new-session -d -s "$session_name" -x 250 -y 50 -c "$launch_dir" -e "PWD=$launch_dir" \; \
+        set-option -t "$session_name" history-limit 100000 \; \
+        new-window -t "$session_name" -c "$launch_dir" -e "PWD=$launch_dir" \; \
+        kill-window -t "$session_name:{start}"
 
     # Store the original project path for later retrieval
     if [[ -n "$project" ]]; then
@@ -295,32 +796,38 @@ cmd_launch() {
         tmux set-option -t "$session_name" @juliaserver_label "$label"
     fi
 
-    # Wait a moment for tmux to be ready
-    sleep 1
+    # Start Julia with the wrapper preloaded (-L): it loads Revise and writes the ready file.
+    local julia_cmd="julia"
+    [[ -n "$project" ]] && julia_cmd="$julia_cmd --project=\"$project\""
+    tmux send-keys -t "$session_name" -l "cd \"$launch_dir\" && $julia_cmd -t auto -L \"$state_dir/jls_server.jl\""
+    tmux send-keys -t "$session_name" Enter
 
-    # Start Julia with appropriate project setting
-    if [[ -z "$project" ]]; then
-        tmux send-keys -t "$session_name" "cd \"$launch_dir\" && julia -t auto" C-m
-    else
-        tmux send-keys -t "$session_name" "cd \"$launch_dir\" && julia --project=\"$project\" -t auto" C-m
-    fi
-
-    # Wait for Julia to start
-    sleep 3
-    if _julia_gone "$session_name"; then
-        _report_julia_gone "$session_name"
-        return 3
-    fi
-
-    # Load Revise if available (silently skip if not installed)
-    tmux send-keys -t "$session_name" 'if Base.find_package("Revise") !== nothing; using Revise; end' C-m
+    # Wait until the REPL is ready, or Julia is gone. The pane shows a shell until Julia
+    # starts, so only call Julia gone after it was seen running, or after 15s.
+    local deadline
+    deadline=$(_deadline_for "$timeout")
+    local start=$SECONDS seen_julia=0
+    while ! _julia_pid "$session_name" >/dev/null; do
+        local cmd
+        cmd=$(tmux display-message -t "$session_name" -p '#{pane_current_command}' 2>/dev/null || echo "")
+        [[ "$cmd" == julia* ]] && seen_julia=1
+        if [[ $seen_julia -eq 1 || $((SECONDS - start)) -ge 15 ]] && _julia_gone "$session_name"; then
+            _report_julia_gone "$session_name"
+            return 3
+        fi
+        if _deadline_passed "$deadline"; then
+            echo "Timeout: Julia was not ready after ${timeout}s. It may still be starting; check with: juliaserver attach ${project:-}"
+            return 1
+        fi
+        sleep 0.2
+    done
 
     # Warn on the user-facing terminal if Revise isn't installed
     if ! grep -rq "Revise" "$HOME/.julia/environments"/*/Project.toml 2>/dev/null; then
         echo "Note: Revise.jl not found. Add to your global Julia environment for auto-reloading."
     fi
 
-    echo "Session '$session_name' started successfully!"
+    echo "Session '$session_name' is ready ($((SECONDS - start))s)."
     if [[ -n "$label" ]]; then
         local sanitized="${session_name#julia_}"
         echo "Use 'juliaserver run $sanitized <script.jl>' to run scripts"
@@ -334,6 +841,23 @@ cmd_launch() {
     fi
 }
 
+_parse_target() {
+    # If $1 names a session or project, set _JLS_PROJECT or _JLS_SESSION and return 0, so
+    # the caller shifts it off. Otherwise return 1: $1 is the script or code.
+    _JLS_PROJECT=""
+    _JLS_SESSION=""
+    local arg="${1:-}"
+    if [[ "$arg" == julia_* ]] && tmux has-session -t "$arg" 2>/dev/null; then
+        _JLS_SESSION="$arg"
+    elif [[ "$arg" == @* ]] || [[ "$arg" == "." ]] || [[ -d "$arg" ]]; then
+        _JLS_PROJECT="$arg"
+    elif [[ -n "$arg" ]] && [[ "$arg" =~ ^[A-Za-z0-9_.-]+$ ]] && tmux has-session -t "julia_$arg" 2>/dev/null; then
+        _JLS_SESSION="julia_$arg"
+    else
+        return 1
+    fi
+}
+
 cmd_run() {
     local project=""
     local script=""
@@ -343,19 +867,16 @@ cmd_run() {
     local isolated=1  # Default to isolated mode
     local timeout=0   # 0 = no timeout; used only when waiting for output
 
-    # Check if first arg is a project spec, named session, or script
     local session_name=""
-    if [[ "$1" == @* ]] || [[ "$1" == "." ]] || [[ -d "$1" ]]; then
-        project="$1"
-        shift
-    elif tmux has-session -t "julia_$1" 2>/dev/null; then
-        session_name="julia_$1"
+    if _parse_target "${1:-}"; then
+        project="$_JLS_PROJECT"
+        session_name="$_JLS_SESSION"
         shift
     fi
 
     # Get the script path
-    script="$1"
-    shift
+    script="${1:-}"
+    [[ $# -gt 0 ]] && shift
 
     if [[ -z "$script" ]]; then
         echo "Error: No script specified"
@@ -380,7 +901,7 @@ cmd_run() {
                 no_color=1
                 ;;
             --timeout)
-                if [[ -z "${2:-}" ]]; then
+                if [[ -z "${2:-}" ]] || ! _valid_timeout "$2"; then
                     echo "Error: --timeout requires a value in seconds"
                     return 1
                 fi
@@ -401,17 +922,7 @@ cmd_run() {
     if [[ -z "$session_name" ]]; then
         session_name=$(_resolve_session_name "$project")
     fi
-
-    # Check if session exists
-    if ! tmux has-session -t "$session_name" 2>/dev/null; then
-        echo "Error: Julia session '$session_name' is not running"
-        if [[ -z "$project" ]]; then
-            echo "Start it first with: juliaserver launch"
-        else
-            echo "Start it first with: juliaserver launch $project"
-        fi
-        return 1
-    fi
+    _require_session "$session_name" "$project" || return 1
 
     if _julia_gone "$session_name"; then
         _report_julia_gone "$session_name"
@@ -422,84 +933,102 @@ cmd_run() {
     if [[ "$script" != /* ]]; then
         script="$(pwd)/$script"
     fi
-
-    echo "Running $script in session '$session_name'..."
-    if [[ $isolated -eq 1 ]]; then
-        echo "Mode: isolated (in JLSClientModule)"
-    else
-        echo "Mode: running in Main namespace"
+    if [[ ! -f "$script" ]]; then
+        echo "Error: script not found: $script"
+        return 1
     fi
 
-    # Build the Julia command with ARGS if there are arguments
-    local julia_cmd
-    local include_cmd
+    local ns="module"
+    [[ $isolated -eq 0 ]] && ns="main"
+    local deadline
+    deadline=$(_deadline_for "$timeout")
 
-    if [[ ${#script_args[@]} -gt 0 ]]; then
-        # Build Julia array of arguments, properly escaped
-        local args_str=""
-        for arg in "${script_args[@]}"; do
-            # Escape backslashes and quotes in the argument
-            local escaped_arg="${arg//\\/\\\\}"
-            escaped_arg="${escaped_arg//\"/\\\"}"
-            args_str="${args_str}\"${escaped_arg}\", "
-        done
-        # Remove trailing comma and space
-        args_str="${args_str%, }"
+    local status=0
+    # ${arr[@]+...}: bash 3.2 treats an empty array as unset under set -u.
+    _submit_or_report "$session_name" "$deadline" script "$ns" "$script" ${script_args[@]+"${script_args[@]}"} || status=$?
+    [[ $status -ne 0 ]] && return $status
+    local id="$_JLS_RUN_ID"
 
-        include_cmd="empty!(ARGS); append!(ARGS, [${args_str}]); include(\"$script\")"
-        echo "With arguments: ${script_args[*]}"
-    else
-        include_cmd="include(\"$script\")"
-    fi
-
-    # Wrap in module if isolated flag is set
-    if [[ $isolated -eq 1 ]]; then
-        julia_cmd="module JLSClientModule; ${include_cmd}; end"
-    else
-        julia_cmd="$include_cmd"
-    fi
-
-    # Send the include command
-    tmux send-keys -t "$session_name" "$julia_cmd" C-m
-
-    # Attach to the session only if --attach or -a flag was provided
     if [[ $should_attach -eq 1 ]]; then
-        echo "Attaching to session (press Ctrl+b then d to detach)..."
+        echo "Sent $script to session '$session_name' as $id. Attaching (Ctrl+b d to detach)..." >&2
         sleep 0.5
         tmux attach -t "$session_name"
+    elif [[ $show_output -eq 1 ]]; then
+        _finish_run "$session_name" "$id" "$deadline" "$no_color" "$timeout"
     else
-        echo "Script sent to session '$session_name'"
-
-        # Capture and display output only if --output/--await was provided
-        local exit_code=0
-        if [[ $show_output -eq 1 ]]; then
-            # Wait for command to finish
-            local status=0
-            _wait_for_idle "$session_name" "$timeout" || status=$?
-            if [[ $status -eq 3 ]]; then
-                _report_julia_gone "$session_name"
-                return 3
-            elif [[ $status -ne 0 ]]; then
-                echo "Timeout: command still running after ${timeout}s."
-                exit_code=1
-            fi
-
-            # Capture output using cmd_print logic
-            local print_args=("$session_name")
-            if [[ $no_color -eq 1 ]]; then
-                print_args+=("--no-color")
-            fi
-            cmd_print "${print_args[@]}"
-
-            if [[ $exit_code -eq 0 ]] && _last_output_has_error "$session_name"; then
-                exit_code=2
-            fi
-        fi
-
-        echo ""
-        echo "Use 'juliaserver attach $project' to attach to the session"
-        return $exit_code
+        echo "Sent $script to session '$session_name' as $id."
+        echo "See its output with: juliaserver wait ${project:-${session_name#julia_}} && juliaserver print ${project:-${session_name#julia_}}"
     fi
+}
+
+cmd_eval() {
+    local project="" session_name="" code="" have_code=0
+    local no_color=0 timeout=0
+
+    if _parse_target "${1:-}"; then
+        project="$_JLS_PROJECT"
+        session_name="$_JLS_SESSION"
+        shift
+    fi
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --no-color) no_color=1 ;;
+            --timeout)
+                if [[ -z "${2:-}" ]] || ! _valid_timeout "$2"; then
+                    echo "Error: --timeout requires a value in seconds"
+                    return 1
+                fi
+                timeout="$2"
+                shift
+                ;;
+            --timeout=*) timeout="${1#--timeout=}" ;;
+            *)
+                if [[ $have_code -eq 1 ]]; then
+                    if [[ -z "$project$session_name" ]]; then
+                        # Two arguments, and the first is no session: likely a typo or a
+                        # session that has stopped.
+                        echo "Error: Julia session '$code' is not running (see: juliaserver list)"
+                    else
+                        echo "Error: eval takes one CODE argument; quote the code, or pass it on stdin."
+                    fi
+                    return 1
+                fi
+                code="$1"
+                have_code=1
+                ;;
+        esac
+        shift
+    done
+
+    if [[ $have_code -eq 0 || "$code" == "-" ]]; then
+        if [[ -t 0 ]]; then
+            echo "Error: no code given"
+            echo "Usage: juliaserver eval [target] <code|-> [--timeout SECS] [--no-color]"
+            return 1
+        fi
+        code=$(cat)
+    fi
+    if [[ -z "${code//[[:space:]]/}" ]]; then
+        echo "Error: no code given"
+        return 1
+    fi
+
+    if [[ -z "$session_name" ]]; then
+        session_name=$(_resolve_session_name "$project")
+    fi
+    _require_session "$session_name" "$project" || return 1
+    if _julia_gone "$session_name"; then
+        _report_julia_gone "$session_name"
+        return 3
+    fi
+
+    local deadline
+    deadline=$(_deadline_for "$timeout")
+    local status=0
+    _submit_or_report "$session_name" "$deadline" eval main "$code" || status=$?
+    [[ $status -ne 0 ]] && return $status
+    _finish_run "$session_name" "$_JLS_RUN_ID" "$deadline" "$no_color" "$timeout"
 }
 
 cmd_print() {
@@ -535,16 +1064,32 @@ cmd_print() {
         return 1
     fi
 
-    # Capture output with ANSI codes (including scrollback history)
-    local captured_output=$(tmux capture-pane -t "$session_name" -p -e -S -)
+    # The last eval/run/send: print its output file, complete and unwrapped.
+    local id=""
+    if [[ -z "$num_lines" ]] && _julia_pid "$session_name" >/dev/null; then
+        id=$(_last_run_id "$session_name" || true)
+    fi
+    if [[ -n "$id" ]]; then
+        local status_file
+        status_file="$(_state_dir "$session_name")/runs/$id.status"
+        if [[ ! -f "$status_file" ]]; then
+            echo "[jls $id] still running; output so far:" >&2
+        fi
+        _show_run_output "$session_name" "$id" "$no_color"
+        if [[ -f "$status_file" ]] && [[ "$(cat "$status_file")" != ok ]]; then
+            echo "[jls $id] $(cat "$status_file")" >&2
+        fi
+        return 0
+    fi
+
+    # Otherwise scrape the terminal (-J joins wrapped lines).
+    local captured_output=$(tmux capture-pane -t "$session_name" -p -e -J -S -)
     local output_lines=""
 
-    # If num_lines is specified, just capture that many lines
     if [[ -n "$num_lines" ]]; then
         output_lines=$(echo "$captured_output" | tail -n "$num_lines")
     else
         # Default: capture output between last two julia> prompts
-        # Get all julia> prompt line numbers (strip ANSI codes for pattern matching)
         local captured_no_ansi=$(echo "$captured_output" | sed 's/\x1b\[[0-9;]*m//g')
         local prompt_lines=$(echo "$captured_no_ansi" | grep -n "^julia>" | cut -d: -f1)
         local prompt_array=($prompt_lines)
@@ -555,93 +1100,26 @@ cmd_print() {
             return 1
         fi
 
-        # Check if a command is currently running (last line is not a prompt)
         local total_lines=$(echo "$captured_no_ansi" | wc -l | tr -d ' ')
         local last_prompt_line=${prompt_array[$((num_prompts - 1))]}
-        local command_running=0
 
-        # If the last prompt is not on the last line, a command is running
         if [[ $last_prompt_line -lt $total_lines ]]; then
-            command_running=1
-        fi
-
-        if [[ $command_running -eq 1 ]]; then
             # Command is running: show output from last prompt to end
             output_lines=$(echo "$captured_output" | sed -n "$((last_prompt_line + 1)),${total_lines}p")
+        elif [[ $num_prompts -lt 2 ]]; then
+            echo "(no commands have been executed yet)"
+            return 0
         else
-            # Command finished: show output between last two prompts
-            # Need at least 2 prompts to show output between them
-            if [[ $num_prompts -lt 2 ]]; then
-                echo "Output from session '$session_name':"
-                echo "========================================"
-                echo "(no commands have been executed yet)"
-                echo "========================================"
-                return 0
-            fi
-
-            # Get second-to-last and last prompt lines
             local start_line=${prompt_array[$((num_prompts - 2))]}
             local end_line=${prompt_array[$((num_prompts - 1))]}
-
-            # Extract everything between these two prompts (excluding the prompts themselves)
-            # Note: The command is on the same line as the prompt when using send-keys,
-            # so the extracted lines are pure output
             output_lines=$(echo "$captured_output" | sed -n "$((start_line + 1)),$((end_line - 1))p")
-
-            # If no output from the most recent command, try the previous cell
-            if [[ -z "$(echo "$output_lines" | tr -d '[:space:]')" ]] && [[ $num_prompts -ge 3 ]]; then
-                # Get third-to-last and second-to-last prompt lines
-                start_line=${prompt_array[$((num_prompts - 3))]}
-                end_line=${prompt_array[$((num_prompts - 2))]}
-
-                # Extract everything between these two prompts
-                output_lines=$(echo "$captured_output" | sed -n "$((start_line + 1)),$((end_line - 1))p")
-            fi
         fi
     fi
 
-    # Strip ANSI codes if --no-color flag is set
-    if [[ $no_color -eq 1 ]]; then
+    if [[ $no_color -eq 1 ]] || [[ ! -t 1 ]]; then
         output_lines=$(echo "$output_lines" | sed 's/\x1b\[[0-9;]*m//g')
     fi
-
-    # Check for errors in the output (strip ANSI codes for checking only)
-    local has_error=0
-    local error_output=""
-    local output_for_check=$(echo "$output_lines" | sed 's/\x1b\[[0-9;]*m//g')
-    if echo "$output_for_check" | grep -q "^ERROR:"; then
-        has_error=1
-        # Extract error and stacktrace, preserving ANSI codes unless --no-color was set
-        if [[ $no_color -eq 1 ]]; then
-            error_output=$(echo "$output_for_check" | sed -n '/^ERROR:/,$p')
-        else
-            error_output=$(echo "$output_lines" | sed 's/\x1b\[[0-9;]*m//g' | sed -n '/^ERROR:/,$p')
-            # Re-extract with ANSI codes by finding the line in original output
-            local first_error_line=$(echo "$output_for_check" | grep -n "^ERROR:" | head -1 | cut -d: -f1)
-            if [[ -n "$first_error_line" ]]; then
-                error_output=$(echo "$output_lines" | tail -n +$first_error_line)
-            fi
-        fi
-    fi
-
-    # Display output
-    if [[ $has_error -eq 1 ]] && [[ -z "$num_lines" ]]; then
-        # Error detected and no numeric flag: show only error and stacktrace
-        echo "Output from session '$session_name':"
-        echo "========================================"
-        echo "$error_output"
-        echo "========================================"
-    else
-        # Normal output display (might include error if num_lines was specified)
-        echo "Output from session '$session_name':"
-        echo "========================================"
-        if [[ -n "$output_lines" ]]; then
-            echo "$output_lines"
-        else
-            echo "(no output since last prompt)"
-        fi
-        echo "========================================"
-    fi
+    echo "$output_lines"
 }
 
 cmd_wait() {
@@ -652,12 +1130,16 @@ cmd_wait() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --timeout)
-                if [[ -z "${2:-}" ]]; then
+                if [[ -z "${2:-}" ]] || ! _valid_timeout "$2"; then
                     echo "Error: --timeout requires a value in seconds"
                     return 1
                 fi
                 timeout="$2"
                 shift 2
+                ;;
+            --timeout=*)
+                timeout="${1#--timeout=}"
+                shift
                 ;;
             *)
                 if [[ -z "$target" ]]; then
@@ -678,6 +1160,30 @@ cmd_wait() {
         return 1
     fi
 
+    # The last eval/run/send: wait for its end marker.
+    local id=""
+    if _julia_pid "$session_name" >/dev/null; then
+        id=$(_last_run_id "$session_name" || true)
+    fi
+    if [[ -n "$id" ]]; then
+        local deadline status=0
+        deadline=$(_deadline_for "$timeout")
+        _wait_run "$session_name" "$id" "$deadline" || status=$?
+        case $status in
+            1) echo "Timeout: command still running after ${timeout}s."; return 1 ;;
+            3) _report_julia_gone "$session_name"; return 3 ;;
+        esac
+        local rc=0
+        _run_exit_code "$session_name" "$id" || rc=$?
+        case $rc in
+            0) echo "Command completed." ;;
+            2) echo "The last command ended with: $(cat "$(_state_dir "$session_name")/runs/$id.status")" ;;
+            *) echo "The last command was lost before it started." ;;
+        esac
+        return $rc
+    fi
+
+    # Nothing sent through juliaserver: wait for the julia> prompt instead.
     if _is_session_idle "$session_name"; then
         echo "Session '$session_name' is idle."
     else
@@ -791,6 +1297,7 @@ cmd_kill() {
 
     echo "Killing Julia session '$session_name'..."
     tmux kill-session -t "$session_name"
+    rm -rf "$(_state_dir "$session_name")"
     echo "Session killed."
 }
 
@@ -818,74 +1325,74 @@ cmd_attach() {
 }
 
 cmd_send() {
-    local project=""
-    local command=""
+    local project="" session_name="" raw=0
+    local words=()
 
-    # Check if any arguments provided
     if [[ $# -eq 0 ]]; then
         echo "Error: No command specified"
-        echo "Usage: juliaserver send [project] <command|interrupt>"
+        echo "Usage: juliaserver send [project] <command|interrupt> [--raw]"
         echo ""
         echo "Examples:"
         echo "  juliaserver send interrupt                 # Send Ctrl+C to global session"
         echo "  juliaserver send @dev interrupt            # Send Ctrl+C to @dev session"
         echo "  juliaserver send 'println(\"hello\")'      # Execute Julia code in global"
         echo "  juliaserver send @dev 'x = 42'             # Execute Julia code in @dev"
+        echo "  juliaserver send . ']st'                   # Type into Pkg mode"
         return 1
     fi
 
-    # Check if first arg is a project spec, session name, or named session
-    local session_name=""
-    if [[ "$1" == julia_* ]] || [[ "$1" == @* ]] || [[ "$1" == "." ]] || [[ -d "$1" ]]; then
-        project="$1"
-        shift
-    elif tmux has-session -t "julia_$1" 2>/dev/null; then
-        session_name="julia_$1"
+    if _parse_target "$1"; then
+        project="$_JLS_PROJECT"
+        session_name="$_JLS_SESSION"
         shift
     fi
-
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --raw) raw=1 ;;
+            *) words+=("$1") ;;
+        esac
+        shift
+    done
     # Get the command (everything remaining)
-    command="$*"
+    local command="${words[*]+${words[*]}}"
 
     if [[ -z "$command" ]]; then
         echo "Error: No command specified"
-        echo "Usage: juliaserver send [project] <command|interrupt>"
-        echo ""
-        echo "Examples:"
-        echo "  juliaserver send interrupt                 # Send Ctrl+C to global session"
-        echo "  juliaserver send @dev interrupt            # Send Ctrl+C to @dev session"
-        echo "  juliaserver send 'println(\"hello\")'      # Execute Julia code in global"
-        echo "  juliaserver send @dev 'x = 42'             # Execute Julia code in @dev"
+        echo "Usage: juliaserver send [project] <command|interrupt> [--raw]"
         return 1
     fi
 
-    # Get session name (if not already resolved via named session)
     if [[ -z "$session_name" ]]; then
         session_name=$(_resolve_session_name "$project")
     fi
+    _require_session "$session_name" "$project" || return 1
 
-    # Check if session exists
-    if ! tmux has-session -t "$session_name" 2>/dev/null; then
-        echo "Error: Julia session '$session_name' is not running"
-        if [[ -z "$project" ]]; then
-            echo "Start it first with: juliaserver launch"
-        else
-            echo "Start it first with: juliaserver launch $project"
-        fi
-        return 1
-    fi
-
-    # Handle special case: interrupt
     if [[ "$command" == "interrupt" ]]; then
+        # No lock: an interrupt must get through while others wait on the session.
         echo "Sending interrupt (Ctrl+C) to session '$session_name'..."
         tmux send-keys -t "$session_name" C-c
         echo "Interrupt sent."
-    else
-        # Send arbitrary command
-        echo "Sending command to session '$session_name': $command"
-        tmux send-keys -t "$session_name" "$command" C-m
-        echo "Command sent."
+        return 0
     fi
+
+    if [[ $raw -eq 1 ]] || [[ "$command" == "]"* ]] || [[ "$command" == ";"* ]] || [[ "$command" == "?"* ]]; then
+        # Keystrokes into the REPL, for Pkg/shell/help modes. Not tracked by print or wait.
+        _lock "$session_name" 0
+        tmux send-keys -t "$session_name" -l "$command"
+        tmux send-keys -t "$session_name" Enter
+        _unlock
+        echo "Typed into session '$session_name': $command"
+        return 0
+    fi
+
+    if _julia_gone "$session_name"; then
+        _report_julia_gone "$session_name"
+        return 3
+    fi
+    local status=0
+    _submit_or_report "$session_name" 0 eval main "$command" || status=$?
+    [[ $status -ne 0 ]] && return $status
+    echo "Sent to session '$session_name' as $_JLS_RUN_ID: $command"
 }
 
 cmd_killall() {
@@ -903,6 +1410,7 @@ cmd_killall() {
         if [[ "$session_name" == julia_* ]]; then
             echo "Killing session '$session_name'..."
             tmux kill-session -t "$session_name" 2>/dev/null
+            rm -rf "$(_state_dir "$session_name")"
             ((killed++)) || true
         fi
     done < <(tmux list-sessions 2>/dev/null)
@@ -1072,7 +1580,7 @@ cmd_info() {
     local session_index=0
     
     for session_name in "${sessions_to_show[@]}"; do
-        ((session_index++))
+        session_index=$((session_index + 1))  # not ((i++)): it returns 1 at 0, which set -e treats as failure in bash 4.1+
         # Get session metadata from tmux
         local session_info=$(tmux list-sessions -F "#{session_name}:#{session_created}:#{session_windows}:#{session_attached}" 2>/dev/null | grep "^${session_name}:")
         
@@ -1131,7 +1639,12 @@ cmd_info() {
         
         # Status: idle/busy from REPL prompt detection, attached/detached from tmux
         local activity="busy"
-        if _is_session_idle "$session_name"; then
+        local last_id
+        last_id=$(_last_run_id "$session_name" || true)
+        if [[ -n "$last_id" ]] && _julia_pid "$session_name" >/dev/null \
+            && [[ ! -f "$(_state_dir "$session_name")/runs/$last_id.status" ]]; then
+            activity="busy ($last_id)"
+        elif _is_session_idle "$session_name"; then
             activity="idle"
         fi
         local attach_state="detached"
@@ -1166,6 +1679,7 @@ cmd_info() {
 }
 
 # ==============================================================================
+
 # Main Entry Point
 # ==============================================================================
 
@@ -1197,13 +1711,16 @@ main() {
                 esac
                 shift
             done
-            set -- "${filtered_args[@]}"
+            set -- ${filtered_args[@]+"${filtered_args[@]}"}
             ;;
     esac
 
     case "$command" in
         launch|start|server)
             cmd_launch "$@"
+            ;;
+        eval)
+            cmd_eval "$@"
             ;;
         run|exec|client)
             cmd_run "$@"
@@ -1246,5 +1763,7 @@ main() {
     esac
 }
 
-# Run main function
-main "$@"
+# Run main function (not when sourced, so tests can call the helpers directly)
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

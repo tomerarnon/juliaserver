@@ -82,7 +82,7 @@ _juliaserver() {
     fi
 
     # Command list (including aliases)
-    local commands="launch start server run exec client print output show wait send attach list ls info kill stop killall help version"
+    local commands="launch start server eval run exec client print output show wait send attach list ls info kill stop killall help version"
 
     # Position 1: Complete command names
     if [[ $cword -eq 1 ]]; then
@@ -146,13 +146,13 @@ _juliaserver() {
                 else
                     # Position 2 was SCRIPT, position 3 is flags or args
                     if [[ "$cur" == -* ]]; then
-                        COMPREPLY=( $(compgen -W "--attach -a --output -o --run-in-main -m --no-color" -- "$cur") )
+                        COMPREPLY=( $(compgen -W "--attach -a --output -o --await --timeout --run-in-main -m --no-color" -- "$cur") )
                     fi
                 fi
             elif [[ $cword -ge 4 ]]; then
                 # Only complete flags if they start with dash
                 if [[ "$cur" == -* ]]; then
-                    COMPREPLY=( $(compgen -W "--attach -a --output -o --run-in-main -m --no-color" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "--attach -a --output -o --await --timeout --run-in-main -m --no-color" -- "$cur") )
                 fi
             fi
             ;;
@@ -185,6 +185,20 @@ _juliaserver() {
                 COMPREPLY=()
             elif [[ $has_target -eq 0 ]]; then
                 # Complete TARGET (session names, labels, or project specs)
+                local sessions=$(_juliaserver_get_sessions)
+                local specs=$(_juliaserver_get_project_specs)
+                local labels=$(_juliaserver_get_labels)
+                COMPREPLY=( $(compgen -W "$sessions $specs $labels" -- "$cur") )
+            fi
+            ;;
+
+        eval)
+            # eval [TARGET] [CODE|-] [--timeout SECS] [--no-color]
+            if [[ "$prev" == "--timeout" ]]; then
+                COMPREPLY=()
+            elif [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--timeout --no-color" -- "$cur") )
+            elif [[ $cword -eq 2 ]]; then
                 local sessions=$(_juliaserver_get_sessions)
                 local specs=$(_juliaserver_get_project_specs)
                 local labels=$(_juliaserver_get_labels)

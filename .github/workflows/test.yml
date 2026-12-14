@@ -1,0 +1,36 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Julia ${{ matrix.julia }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        julia: ['1.10', '1.11', '1']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia }}
+      - name: Install tmux
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then brew install tmux; else sudo apt-get update && sudo apt-get install -y tmux; fi
+      - name: Install Revise
+        run: julia -e 'using Pkg; Pkg.add("Revise")'
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: shellcheck -S error juliaserver test_wait.sh test_julia.sh
+      - name: Basic tests
+        run: make test
+      - name: tmux tests with a fake REPL
+        run: make test-wait
+      - name: Julia integration tests
+        run: make test-julia

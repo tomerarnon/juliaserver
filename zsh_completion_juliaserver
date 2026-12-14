@@ -52,6 +52,7 @@ _juliaserver() {
 
     local commands=(
         'launch:Launch a Julia REPL session in tmux'
+        'eval:Evaluate Julia code and print its output'
         'run:Run a script in an existing session'
         'print:Print output from session'
         'wait:Wait for a running command to finish'
@@ -78,6 +79,7 @@ _juliaserver() {
                 launch|start|server)
                     _arguments \
                         '(-n --name)'{-n,--name}'[Name for the session]:name:' \
+                        '--timeout[Seconds to wait for Julia to be ready]:seconds:' \
                         '1:project:_juliaserver_project_specs'
                     ;;
                 run|exec|client)
@@ -86,6 +88,8 @@ _juliaserver() {
                         '--attach[Attach to session after running]' \
                         '-o[Capture and display output]' \
                         '--output[Capture and display output]' \
+                        '--await[Wait and display output]' \
+                        '--timeout[Give up waiting after SECS]:seconds:' \
                         '-m[Run in Main namespace]' \
                         '--run-in-main[Run in Main namespace]' \
                         '--no-color[Strip ANSI color codes]' \
@@ -97,6 +101,12 @@ _juliaserver() {
                     _arguments \
                         '*:target or options:_juliaserver_print_args'
                     ;;
+                eval)
+                    _arguments \
+                        '--timeout[Give up waiting after SECS]:seconds:' \
+                        '--no-color[Strip ANSI color codes]' \
+                        '1:target:_juliaserver_targets'
+                    ;;
                 wait)
                     _arguments \
                         '--timeout[Timeout in seconds]:seconds:' \
@@ -105,6 +115,7 @@ _juliaserver() {
                 send)
                     _arguments \
                         '1:project or command:_juliaserver_send_first' \
+                        '--raw[Type the code as keystrokes]' \
                         '2:command:(interrupt)'
                     ;;
                 attach|kill|stop)

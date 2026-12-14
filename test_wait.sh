@@ -23,7 +23,14 @@ setup() {
     sleep 0.5
     # Clear to get a clean pane
     tmux send-keys -t "$TEST_SESSION" 'clear' C-m
-    sleep 0.3
+    # Wait until the cursor sits on the fake prompt (slow CI machines need more than 0.3s).
+    local i
+    for i in $(seq 1 50); do
+        local y
+        y=$(tmux display-message -t "$TEST_SESSION" -p '#{cursor_y}')
+        tmux capture-pane -t "$TEST_SESSION" -p -S "$y" -E "$y" | grep -q '^julia>' && break
+        sleep 0.1
+    done
 }
 
 teardown() {
@@ -294,6 +301,64 @@ test_run_output_waits() {
 }
 
 # ============================================================================
+# Tests for: the session lock
+# ============================================================================
+
+test_lock_excludes() {
+    echo "TEST: the session lock lets one process in at a time"
+    # Separate processes that exit at once, as concurrent jls calls do. Each takes the lock,
+    # reads a counter, and writes it back plus one; a lost update means two held the lock.
+    local state
+    state=$(mktemp -d "${TMPDIR:-/tmp}/jls_lock.XXXXXX")
+    local i
+    for i in $(seq 1 30); do
+        JLS_STATE_DIR="$state" bash -c '
+            source "$1"
+            _lock s 0
+            f="$(_state_dir s)/count"
+            n=$(cat "$f" 2>/dev/null || echo 0)
+            echo $((n + 1)) > "$f"
+            _unlock' _ "$JLS" &
+    done
+    wait
+    local count
+    count=$(cat "$state/juliaserver-$UID/s/count")
+    if [[ "$count" == 30 ]]; then
+        echo "  PASS: no lost updates (30 of 30)"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: lost updates ($count of 30)"
+        FAIL=$((FAIL + 1))
+        ERRORS="$ERRORS\n  - the session lock let two processes in"
+    fi
+    rm -rf "$state"
+}
+
+test_lock_timeout() {
+    echo "TEST: a held lock times out instead of blocking forever"
+    local state
+    state=$(mktemp -d "${TMPDIR:-/tmp}/jls_lock.XXXXXX")
+    # The holder's own child must not inherit the lock's descriptor (9>&-), or the child keeps
+    # the lock after the holder dies. jls's own children while it holds the lock (tmux,
+    # cat, a 0.1s sleep) live for milliseconds.
+    JLS_STATE_DIR="$state" bash -c 'source "$1"; _lock s 0; touch "$2"; sleep 4 9>&-' _ "$JLS" "$state/held" &
+    local holder=$!
+    local i
+    for i in $(seq 1 100); do [[ -f "$state/held" ]] && break; sleep 0.05; done
+    local start=$SECONDS rc=0
+    JLS_STATE_DIR="$state" bash -c 'source "$1"; _lock s "$(_deadline_for 1)"' _ "$JLS" || rc=$?
+    assert_exit_code "exit code is 1" 1 "$rc"
+    assert_le "gave up near the timeout" $((SECONDS - start)) 3
+    kill "$holder" 2>/dev/null
+    wait "$holder" 2>/dev/null
+    echo "TEST: a lock is free once its holder is killed"
+    rc=0
+    JLS_STATE_DIR="$state" bash -c 'source "$1"; _lock s "$(_deadline_for 1)"' _ "$JLS" || rc=$?
+    assert_exit_code "exit code is 0" 0 "$rc"
+    rm -rf "$state"
+}
+
+# ============================================================================
 # Run
 # ============================================================================
 
@@ -323,6 +388,10 @@ echo ""
 test_run_timeout_needs_value
 echo ""
 test_run_output_waits
+echo ""
+test_lock_excludes
+echo ""
+test_lock_timeout
 
 echo ""
 echo "========================================"
