@@ -874,7 +874,7 @@ cmd_launch() {
         [[ $status -ne 0 ]] && return $status
         [[ -f "$state_dir/sigint_ignored" ]] || break
         if [[ $attempt -eq 3 ]]; then
-            echo "Warning: Julia ignores interrupts in this session; 'send interrupt' will not work."
+            echo "Warning: Julia ignores interrupts in this session; 'send interrupt' will not work. Kill this session and launch it again."
         else
             echo "Julia started with interrupts ignored; restarting it."
             tmux kill-session -t "$session_name"
