@@ -275,6 +275,22 @@ _state_dir() {
     echo "${root%/}/juliaserver-$UID/$1"
 }
 
+_write_env_launcher() {
+    # Write a script that runs its arguments with the caller's PATH and JULIA* variables.
+    # A new tmux pane otherwise gets those of whoever started the tmux server.
+    local file="$1/with_env.sh" name
+    (
+        umask 077
+        {
+            echo 'for v in $(env | sed -n '\''s/^\(JULIA[A-Za-z0-9_]*\)=.*/\1/p'\''); do unset "$v"; done'
+            for name in PATH $(compgen -e | grep '^JULIA'); do
+                printf "export %s='%s'\n" "$name" "$(printf '%s' "${!name}" | sed "s/'/'\\\\''/g")"
+            done
+            echo 'exec "$@"'
+        } > "$file"
+    )
+}
+
 _write_wrapper() {
     # Write the Julia side of juliaserver into the state directory $1.
     local dir="$1"
@@ -764,6 +780,7 @@ cmd_launch() {
     state_dir=$(_state_dir "$session_name")
     rm -rf "$state_dir"
     _write_wrapper "$state_dir"
+    _write_env_launcher "$state_dir"
 
     # Start in the caller's directory. Without this the shell inherits the tmux server's
     # directory and global PWD, which may be a since-deleted directory (e.g. a removed git
@@ -799,7 +816,7 @@ cmd_launch() {
     # Start Julia with the wrapper preloaded (-L): it loads Revise and writes the ready file.
     local julia_cmd="julia"
     [[ -n "$project" ]] && julia_cmd="$julia_cmd --project=\"$project\""
-    tmux send-keys -t "$session_name" -l "cd \"$launch_dir\" && $julia_cmd -t auto -L \"$state_dir/jls_server.jl\""
+    tmux send-keys -t "$session_name" -l "cd \"$launch_dir\" && /bin/sh \"$state_dir/with_env.sh\" $julia_cmd -t auto -L \"$state_dir/jls_server.jl\""
     tmux send-keys -t "$session_name" Enter
 
     # Wait until the REPL is ready, or Julia is gone. The pane shows a shell until Julia

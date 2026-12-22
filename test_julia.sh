@@ -9,6 +9,9 @@ NAME="jlstest$$"
 SESSION="julia_$NAME"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/jls_test.XXXXXX")
 export JLS_STATE_DIR="$WORK/state"
+# A private tmux server, so the tests never touch the user's.
+unset TMUX
+export TMUX_TMPDIR="$WORK"
 PASS=0
 FAIL=0
 ERRORS=""
@@ -53,6 +56,7 @@ dump_state() {
 cleanup() {
     tmux kill-session -t "$SESSION" 2>/dev/null || true
     tmux kill-session -t "julia_${NAME}_legacy" 2>/dev/null || true
+    tmux kill-server 2>/dev/null || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -149,6 +153,23 @@ test_launch() {
     rc=$?
     assert_eq "exit code is 0" 0 "$rc"
     assert_contains "says it is ready" "is ready" "$out"
+}
+
+test_caller_environment() {
+    echo "TEST: a session gets the caller's JULIA* variables, not the tmux server's"
+    local name="${NAME}_env" out rc
+    tmux set-environment -g JULIA_JLS_STALE from-server
+    tmux set-environment -g JULIA_JLS_BOTH from-server
+    out=$(cd "$WORK" && JULIA_JLS_BOTH="it's \$HOME; from caller" "$JLS" launch --name "$name" --timeout 300 < /dev/null 2>&1)
+    rc=$?
+    assert_eq "launch exits 0" 0 "$rc"
+    out=$("$JLS" eval "$name" 'print(get(ENV, "JULIA_JLS_BOTH", "unset"))' 2>&1)
+    assert_eq "the caller's value wins" "it's \$HOME; from caller" "$out"
+    out=$("$JLS" eval "$name" 'print(get(ENV, "JULIA_JLS_STALE", "unset"))' 2>&1)
+    assert_eq "the server's leftover is removed" "unset" "$out"
+    "$JLS" kill "$name" > /dev/null 2>&1
+    tmux set-environment -g -u JULIA_JLS_STALE
+    tmux set-environment -g -u JULIA_JLS_BOTH
 }
 
 test_eval_value() {
@@ -440,7 +461,7 @@ test_kill() {
 # ============================================================================
 
 test_launch
-for t in test_eval_value test_eval_stdin test_eval_error test_logging_and_display test_long_output \
+for t in test_caller_environment test_eval_value test_eval_stdin test_eval_error test_logging_and_display test_long_output \
          test_run_module_and_args test_script_path_with_quote test_script_error test_concurrent_callers \
          test_timeout_then_wait test_send_queues test_interrupt test_repl_modes test_revise \
          test_gui_display_wins test_session_commands test_legacy_session test_julia_exit; do
