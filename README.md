@@ -208,6 +208,10 @@ Named sessions (`--name`) replace the deterministic name entirely — the projec
 
 Julia in a new session gets the `PATH` and `JULIA*` variables of the `jls launch` caller, not those of whoever started the tmux server.
 
+### Interrupts on macOS
+
+When the machine is busy, Julia can start in a state where Ctrl+C (`jls send interrupt`) does nothing. `jls launch` detects this and restarts Julia, up to three times. If it warns that Julia ignores interrupts, run `jls kill` for that session and launch it again.
+
 ### Architecture
 
 1. **`launch`** creates a tmux session and starts Julia with `--project` and a small wrapper module (`JLSServer`, preloaded with `julia -L`) that loads Revise.jl. It returns once the REPL is ready.
