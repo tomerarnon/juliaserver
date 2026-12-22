@@ -160,6 +160,8 @@ test_caller_environment() {
     local name="${NAME}_env" out rc
     tmux set-environment -g JULIA_JLS_STALE from-server
     tmux set-environment -g JULIA_JLS_BOTH from-server
+    # Stands for a shell startup file that sets a variable the caller does not have.
+    tmux set-option -g default-command "env JULIA_JLS_RC=from-rc /bin/sh"
     out=$(cd "$WORK" && JULIA_JLS_BOTH="it's \$HOME; from caller" "$JLS" launch --name "$name" --timeout 300 < /dev/null 2>&1)
     rc=$?
     assert_eq "launch exits 0" 0 "$rc"
@@ -167,9 +169,34 @@ test_caller_environment() {
     assert_eq "the caller's value wins" "it's \$HOME; from caller" "$out"
     out=$("$JLS" eval "$name" 'print(get(ENV, "JULIA_JLS_STALE", "unset"))' 2>&1)
     assert_eq "the server's leftover is removed" "unset" "$out"
+    out=$("$JLS" eval "$name" 'print(get(ENV, "JULIA_JLS_RC", "unset"))' 2>&1)
+    assert_eq "a startup file's variable survives" "from-rc" "$out"
     "$JLS" kill "$name" > /dev/null 2>&1
+    tmux set-option -g -u default-command
     tmux set-environment -g -u JULIA_JLS_STALE
     tmux set-environment -g -u JULIA_JLS_BOTH
+}
+
+test_launch_restarts_deaf_julia() {
+    echo "TEST: a Julia that starts with SIGINT ignored is restarted"
+    local name="${NAME}_deaf" out rc
+    mkdir -p "$WORK/bin"
+    # A julia whose first start really does ignore SIGINT, as after Julia's startup race.
+    echo 'ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), 2, Ptr{Cvoid}(1))' > "$WORK/bin/deaf.jl"
+    printf '#!/bin/sh\nif [ ! -e "%s/bin/started" ]; then\n    touch "%s/bin/started"\n    exec "%s" -L "%s/bin/deaf.jl" "$@"\nfi\nexec "%s" "$@"\n' \
+        "$WORK" "$WORK" "$(command -v julia)" "$WORK" "$(command -v julia)" > "$WORK/bin/julia"
+    chmod +x "$WORK/bin/julia"
+    out=$(cd "$WORK" && PATH="$WORK/bin:$PATH" "$JLS" launch --name "$name" --timeout 300 < /dev/null 2>&1)
+    rc=$?
+    assert_eq "launch exits 0" 0 "$rc"
+    assert_contains "says it restarted" "restarting it" "$out"
+    "$JLS" eval "$name" 'sleep(60)' > "$WORK/deaf.txt" 2>&1 &
+    local pid=$!
+    sleep 2
+    "$JLS" send "$name" interrupt > /dev/null
+    wait $pid
+    assert_eq "the restarted session can be interrupted" 2 "$?"
+    "$JLS" kill "$name" > /dev/null 2>&1
 }
 
 test_eval_value() {
@@ -461,7 +488,7 @@ test_kill() {
 # ============================================================================
 
 test_launch
-for t in test_caller_environment test_eval_value test_eval_stdin test_eval_error test_logging_and_display test_long_output \
+for t in test_caller_environment test_launch_restarts_deaf_julia test_eval_value test_eval_stdin test_eval_error test_logging_and_display test_long_output \
          test_run_module_and_args test_script_path_with_quote test_script_error test_concurrent_callers \
          test_timeout_then_wait test_send_queues test_interrupt test_repl_modes test_revise \
          test_gui_display_wins test_session_commands test_legacy_session test_julia_exit; do

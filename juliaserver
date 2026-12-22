@@ -275,16 +275,25 @@ _state_dir() {
     echo "${root%/}/juliaserver-$UID/$1"
 }
 
+_sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 _write_env_launcher() {
     # Write a script that runs its arguments with the caller's PATH and JULIA* variables.
-    # A new tmux pane otherwise gets those of whoever started the tmux server.
-    local file="$1/with_env.sh" name
+    # A new tmux pane otherwise gets those of whoever started the tmux server. A variable
+    # the caller lacks is removed only if it still has the server's value, so one set by
+    # the pane's shell startup files survives.
+    local file="$1/with_env.sh" name value
     (
         umask 077
         {
-            echo 'for v in $(env | sed -n '\''s/^\(JULIA[A-Za-z0-9_]*\)=.*/\1/p'\''); do unset "$v"; done'
+            while IFS='=' read -r name value; do
+                [[ "$name" =~ ^JULIA[A-Za-z0-9_]*$ && -z "${!name+x}" ]] || continue
+                printf '[ "${%s-}" = %s ] && unset %s\n' "$name" "$(_sh_quote "$value")" "$name"
+            done < <(tmux show-environment -g 2>/dev/null)
             for name in PATH $(compgen -e | grep '^JULIA'); do
-                printf "export %s='%s'\n" "$name" "$(printf '%s' "${!name}" | sed "s/'/'\\\\''/g")"
+                printf 'export %s=%s\n' "$name" "$(_sh_quote "${!name}")"
             done
             echo 'exec "$@"'
         } > "$file"
@@ -322,9 +331,20 @@ function atomic_write(path::AbstractString, content::AbstractString)
     mv(tmp, path; force = true)
 end
 
+# True if this process ignores SIGINT, so that no interrupt can reach it. On macOS, Julia
+# can start this way: its signal thread sets SIGINT to ignored, and when that thread starts
+# late (a busy machine) it undoes the handler that Julia installed before.
+function sigint_ignored()
+    Sys.iswindows() && return false
+    action = zeros(UInt, 32)  # a struct sigaction, whose first field is the handler
+    ccall(:sigaction, Cint, (Cint, Ptr{Cvoid}, Ptr{UInt}), 2, C_NULL, action) == 0 &&
+        action[1] == 1  # SIG_IGN
+end
+
 function init(state_dir::AbstractString)
     STATE_DIR[] = state_dir
     mkpath(joinpath(state_dir, "runs"))
+    sigint_ignored() && touch(joinpath(state_dir, "sigint_ignored"))
     if Base.find_package("Revise") !== nothing && !isdefined(Main, :Revise)
         try
             Core.eval(Main, :(using Revise))
@@ -716,6 +736,70 @@ _submit_or_report() {
 # Commands
 # ==============================================================================
 
+_start_julia() {
+    # Create the tmux session, start Julia in it and wait until the REPL is ready.
+    local session_name="$1" project="$2" label="$3" timeout="$4"
+    local state_dir
+    state_dir=$(_state_dir "$session_name")
+
+    # Start in the caller's directory. Without this the shell inherits the tmux server's
+    # directory and global PWD, which may be a since-deleted directory (e.g. a removed git
+    # worktree); Julia then dies at startup on pwd(). -c alone is not enough: the server's
+    # global PWD still wins in zsh, so set PWD and cd explicitly too.
+    # The pane is 250 columns wide with 100000 lines of history, so attach and print
+    # show long lines and long logs intact. history-limit only applies to windows created
+    # after it is set, so the session's first window is replaced by a second one.
+    local launch_dir
+    launch_dir=$(pwd)
+    tmux new-session -d -s "$session_name" -x 250 -y 50 -c "$launch_dir" -e "PWD=$launch_dir" \; \
+        set-option -t "$session_name" history-limit 100000 \; \
+        new-window -t "$session_name" -c "$launch_dir" -e "PWD=$launch_dir" \; \
+        kill-window -t "$session_name:{start}"
+
+    # Store the original project path for later retrieval
+    if [[ -n "$project" ]]; then
+        # Convert to absolute path if it's a relative path
+        local stored_path="$project"
+        if [[ "$project" != /* ]] && [[ "$project" != @* ]] && [[ "$project" != "." ]]; then
+            stored_path=$(cd "$project" 2>/dev/null && pwd || echo "$project")
+        elif [[ "$project" == "." ]]; then
+            stored_path=$(pwd)
+        fi
+        tmux set-option -t "$session_name" @juliaserver_project "$stored_path"
+    fi
+
+    # Store the label for later retrieval (list, info, completion)
+    if [[ -n "$label" ]]; then
+        tmux set-option -t "$session_name" @juliaserver_label "$label"
+    fi
+
+    # Start Julia with the wrapper preloaded (-L): it loads Revise and writes the ready file.
+    local julia_cmd="julia"
+    [[ -n "$project" ]] && julia_cmd="$julia_cmd --project=\"$project\""
+    tmux send-keys -t "$session_name" -l "cd \"$launch_dir\" && /bin/sh \"$state_dir/with_env.sh\" $julia_cmd -t auto -L \"$state_dir/jls_server.jl\""
+    tmux send-keys -t "$session_name" Enter
+
+    # Wait until the REPL is ready, or Julia is gone. The pane shows a shell until Julia
+    # starts, so only call Julia gone after it was seen running, or after 15s.
+    local deadline
+    deadline=$(_deadline_for "$timeout")
+    local start=$SECONDS seen_julia=0
+    while ! _julia_pid "$session_name" >/dev/null; do
+        local cmd
+        cmd=$(tmux display-message -t "$session_name" -p '#{pane_current_command}' 2>/dev/null || echo "")
+        [[ "$cmd" == julia* ]] && seen_julia=1
+        if [[ $seen_julia -eq 1 || $((SECONDS - start)) -ge 15 ]] && _julia_gone "$session_name"; then
+            _report_julia_gone "$session_name"
+            return 3
+        fi
+        if _deadline_passed "$deadline"; then
+            echo "Timeout: Julia was not ready after ${timeout}s. It may still be starting; check with: juliaserver attach ${project:-}"
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
 cmd_launch() {
     local project=""
     local label="${_JLS_SESSION_LABEL:-}"
@@ -782,61 +866,20 @@ cmd_launch() {
     _write_wrapper "$state_dir"
     _write_env_launcher "$state_dir"
 
-    # Start in the caller's directory. Without this the shell inherits the tmux server's
-    # directory and global PWD, which may be a since-deleted directory (e.g. a removed git
-    # worktree); Julia then dies at startup on pwd(). -c alone is not enough: the server's
-    # global PWD still wins in zsh, so set PWD and cd explicitly too.
-    # The pane is 250 columns wide with 100000 lines of history, so attach and print
-    # show long lines and long logs intact. history-limit only applies to windows created
-    # after it is set, so the session's first window is replaced by a second one.
-    local launch_dir
-    launch_dir=$(pwd)
-    tmux new-session -d -s "$session_name" -x 250 -y 50 -c "$launch_dir" -e "PWD=$launch_dir" \; \
-        set-option -t "$session_name" history-limit 100000 \; \
-        new-window -t "$session_name" -c "$launch_dir" -e "PWD=$launch_dir" \; \
-        kill-window -t "$session_name:{start}"
-
-    # Store the original project path for later retrieval
-    if [[ -n "$project" ]]; then
-        # Convert to absolute path if it's a relative path
-        local stored_path="$project"
-        if [[ "$project" != /* ]] && [[ "$project" != @* ]] && [[ "$project" != "." ]]; then
-            stored_path=$(cd "$project" 2>/dev/null && pwd || echo "$project")
-        elif [[ "$project" == "." ]]; then
-            stored_path=$(pwd)
+    # A Julia that ignores SIGINT cannot be interrupted, and only a restart repairs it.
+    local start=$SECONDS attempt status
+    for attempt in 1 2 3; do
+        status=0
+        _start_julia "$session_name" "$project" "$label" "$timeout" || status=$?
+        [[ $status -ne 0 ]] && return $status
+        [[ -f "$state_dir/sigint_ignored" ]] || break
+        if [[ $attempt -eq 3 ]]; then
+            echo "Warning: Julia ignores interrupts in this session; 'send interrupt' will not work."
+        else
+            echo "Julia started with interrupts ignored; restarting it."
+            tmux kill-session -t "$session_name"
+            rm -f "$state_dir/ready" "$state_dir/sigint_ignored"
         fi
-        tmux set-option -t "$session_name" @juliaserver_project "$stored_path"
-    fi
-
-    # Store the label for later retrieval (list, info, completion)
-    if [[ -n "$label" ]]; then
-        tmux set-option -t "$session_name" @juliaserver_label "$label"
-    fi
-
-    # Start Julia with the wrapper preloaded (-L): it loads Revise and writes the ready file.
-    local julia_cmd="julia"
-    [[ -n "$project" ]] && julia_cmd="$julia_cmd --project=\"$project\""
-    tmux send-keys -t "$session_name" -l "cd \"$launch_dir\" && /bin/sh \"$state_dir/with_env.sh\" $julia_cmd -t auto -L \"$state_dir/jls_server.jl\""
-    tmux send-keys -t "$session_name" Enter
-
-    # Wait until the REPL is ready, or Julia is gone. The pane shows a shell until Julia
-    # starts, so only call Julia gone after it was seen running, or after 15s.
-    local deadline
-    deadline=$(_deadline_for "$timeout")
-    local start=$SECONDS seen_julia=0
-    while ! _julia_pid "$session_name" >/dev/null; do
-        local cmd
-        cmd=$(tmux display-message -t "$session_name" -p '#{pane_current_command}' 2>/dev/null || echo "")
-        [[ "$cmd" == julia* ]] && seen_julia=1
-        if [[ $seen_julia -eq 1 || $((SECONDS - start)) -ge 15 ]] && _julia_gone "$session_name"; then
-            _report_julia_gone "$session_name"
-            return 3
-        fi
-        if _deadline_passed "$deadline"; then
-            echo "Timeout: Julia was not ready after ${timeout}s. It may still be starting; check with: juliaserver attach ${project:-}"
-            return 1
-        fi
-        sleep 0.2
     done
 
     # Warn on the user-facing terminal if Revise isn't installed
