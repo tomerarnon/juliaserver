@@ -177,25 +177,29 @@ test_caller_environment() {
     tmux set-environment -g -u JULIA_JLS_BOTH
 }
 
-test_launch_restarts_deaf_julia() {
-    echo "TEST: a Julia that starts with SIGINT ignored is restarted"
-    local name="${NAME}_deaf" out rc
+test_launch_repairs_deaf_julia() {
+    echo "TEST: a Julia that starts with SIGINT ignored can still be interrupted"
+    if [[ "$(uname)" != Darwin ]]; then
+        echo "  SKIP: the startup race is specific to macOS"
+        return
+    fi
+    local name="${NAME}_deaf" out rc julia
+    julia=$(command -v julia)
     mkdir -p "$WORK/bin"
-    # A julia whose first start really does ignore SIGINT, as after Julia's startup race.
+    # A julia that really does ignore SIGINT at startup, as after Julia's startup race.
     echo 'ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), 2, Ptr{Cvoid}(1))' > "$WORK/bin/deaf.jl"
-    printf '#!/bin/sh\nif [ ! -e "%s/bin/started" ]; then\n    touch "%s/bin/started"\n    exec "%s" -L "%s/bin/deaf.jl" "$@"\nfi\nexec "%s" "$@"\n' \
-        "$WORK" "$WORK" "$(command -v julia)" "$WORK" "$(command -v julia)" > "$WORK/bin/julia"
+    printf '#!/bin/sh\nexec "%s" -L "%s/bin/deaf.jl" "$@"\n' "$julia" "$WORK" > "$WORK/bin/julia"
     chmod +x "$WORK/bin/julia"
     out=$(cd "$WORK" && PATH="$WORK/bin:$PATH" "$JLS" launch --name "$name" --timeout 300 < /dev/null 2>&1)
     rc=$?
     assert_eq "launch exits 0" 0 "$rc"
-    assert_contains "says it restarted" "restarting it" "$out"
+    assert_not_contains "no warning" "ignores interrupts" "$out"
     "$JLS" eval "$name" 'sleep(60)' > "$WORK/deaf.txt" 2>&1 &
     local pid=$!
-    sleep 2
+    sleep 5
     "$JLS" send "$name" interrupt > /dev/null
     wait $pid
-    assert_eq "the restarted session can be interrupted" 2 "$?"
+    assert_eq "the session can be interrupted" 2 "$?"
     "$JLS" kill "$name" > /dev/null 2>&1
 }
 
@@ -488,7 +492,7 @@ test_kill() {
 # ============================================================================
 
 test_launch
-for t in test_caller_environment test_launch_restarts_deaf_julia test_eval_value test_eval_stdin test_eval_error test_logging_and_display test_long_output \
+for t in test_caller_environment test_launch_repairs_deaf_julia test_eval_value test_eval_stdin test_eval_error test_logging_and_display test_long_output \
          test_run_module_and_args test_script_path_with_quote test_script_error test_concurrent_callers \
          test_timeout_then_wait test_send_queues test_interrupt test_repl_modes test_revise \
          test_gui_display_wins test_session_commands test_legacy_session test_julia_exit; do
