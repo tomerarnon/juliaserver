@@ -275,6 +275,32 @@ _state_dir() {
     echo "${root%/}/juliaserver-$UID/$1"
 }
 
+_sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+_write_env_launcher() {
+    # Write a script that runs its arguments with the caller's PATH and JULIA* variables.
+    # A new tmux pane otherwise gets those of whoever started the tmux server. A variable
+    # the caller lacks is removed only if it still has the server's value, so one set by
+    # the pane's shell startup files survives.
+    local file="$1/with_env.sh" line name value
+    (
+        umask 077
+        {
+            while IFS= read -r line; do
+                name=${line%%=*} value=${line#*=}
+                [[ "$name" =~ ^JULIA[A-Za-z0-9_]*$ && -z "${!name+x}" ]] || continue
+                printf '[ "${%s-}" = %s ] && unset %s\n' "$name" "$(_sh_quote "$value")" "$name"
+            done < <(tmux show-environment -g 2>/dev/null)
+            for name in PATH $(compgen -e | grep '^JULIA'); do
+                printf 'export %s=%s\n' "$name" "$(_sh_quote "${!name}")"
+            done
+            echo 'exec "$@"'
+        } > "$file"
+    )
+}
+
 _write_wrapper() {
     # Write the Julia side of juliaserver into the state directory $1.
     local dir="$1"
@@ -306,9 +332,59 @@ function atomic_write(path::AbstractString, content::AbstractString)
     mv(tmp, path; force = true)
 end
 
+# True if this process ignores SIGINT, so that no interrupt can reach it. On macOS, Julia
+# can start this way: its signal thread sets SIGINT to ignored, and when that thread starts
+# late (a busy machine) it undoes the handler that Julia installed before.
+function sigint_ignored()
+    Sys.iswindows() && return false
+    action = zeros(UInt, 32)  # a struct sigaction, whose first field is the handler
+    ccall(:sigaction, Cint, (Cint, Ptr{Cvoid}, Ptr{UInt}), 2, C_NULL, action) == 0 &&
+        action[1] == 1  # SIG_IGN
+end
+
+# What dladdr reports about an address (Dl_info).
+struct DlInfo
+    fname::Cstring
+    fbase::Ptr{Cvoid}
+    sname::Cstring
+    saddr::Ptr{Cvoid}
+end
+
+# Whether `address` is the start of the function `name`.
+function is_function(address::Ptr{Cvoid}, name::String)
+    info = Ref{DlInfo}()
+    ccall(:dladdr, Cint, (Ptr{Cvoid}, Ref{DlInfo}), address, info) != 0 &&
+        info[].saddr == address && unsafe_string(info[].sname) == name
+end
+
+# Put Julia's own SIGINT handler back. It is not exported, so find it in libjulia-internal
+# by its distance from a function that is. Returns false if that is not possible.
+function restore_sigint_handler()
+    Sys.isapple() || return false
+    try
+        lib = Base.Libc.Libdl
+        path = lib.dlpath("libjulia-internal")
+        address = Dict{String,UInt}()
+        for fields in split.(eachline(`nm $path`))
+            length(fields) == 3 && (address[fields[3]] = parse(UInt, fields[1]; base = 16))
+        end
+        exported = lib.dlsym(lib.dlopen(path), :ijl_exit_on_sigint)
+        handler = exported + (address["_sigint_handler"] - address["_ijl_exit_on_sigint"])
+        # A wrong address would crash Julia at the next Ctrl+C.
+        is_function(handler, "sigint_handler") || return false
+        ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), 2, handler)
+        return true
+    catch
+        return false
+    end
+end
+
 function init(state_dir::AbstractString)
     STATE_DIR[] = state_dir
     mkpath(joinpath(state_dir, "runs"))
+    if sigint_ignored() && !restore_sigint_handler()
+        touch(joinpath(state_dir, "sigint_ignored"))
+    end
     if Base.find_package("Revise") !== nothing && !isdefined(Main, :Revise)
         try
             Core.eval(Main, :(using Revise))
@@ -764,6 +840,7 @@ cmd_launch() {
     state_dir=$(_state_dir "$session_name")
     rm -rf "$state_dir"
     _write_wrapper "$state_dir"
+    _write_env_launcher "$state_dir"
 
     # Start in the caller's directory. Without this the shell inherits the tmux server's
     # directory and global PWD, which may be a since-deleted directory (e.g. a removed git
@@ -799,7 +876,7 @@ cmd_launch() {
     # Start Julia with the wrapper preloaded (-L): it loads Revise and writes the ready file.
     local julia_cmd="julia"
     [[ -n "$project" ]] && julia_cmd="$julia_cmd --project=\"$project\""
-    tmux send-keys -t "$session_name" -l "cd \"$launch_dir\" && $julia_cmd -t auto -L \"$state_dir/jls_server.jl\""
+    tmux send-keys -t "$session_name" -l "cd \"$launch_dir\" && /bin/sh \"$state_dir/with_env.sh\" $julia_cmd -t auto -L \"$state_dir/jls_server.jl\""
     tmux send-keys -t "$session_name" Enter
 
     # Wait until the REPL is ready, or Julia is gone. The pane shows a shell until Julia
@@ -821,6 +898,10 @@ cmd_launch() {
         fi
         sleep 0.2
     done
+
+    if [[ -f "$state_dir/sigint_ignored" ]]; then
+        echo "Warning: Julia ignores interrupts in this session; 'send interrupt' will not work. Kill this session and launch it again."
+    fi
 
     # Warn on the user-facing terminal if Revise isn't installed
     if ! grep -rq "Revise" "$HOME/.julia/environments"/*/Project.toml 2>/dev/null; then
