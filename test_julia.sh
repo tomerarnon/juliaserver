@@ -7,7 +7,7 @@ set -uo pipefail
 JLS="$(cd "$(dirname "$0")" && pwd)/juliaserver"
 NAME="jlstest$$"
 SESSION="julia_$NAME"
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/jls_test.XXXXXX")
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/jls_test.XXXXXX") || exit 1
 export JLS_STATE_DIR="$WORK/state"
 # A private tmux server, so the tests never touch the user's.
 unset TMUX
@@ -56,7 +56,8 @@ dump_state() {
 cleanup() {
     tmux kill-session -t "$SESSION" 2>/dev/null || true
     tmux kill-session -t "julia_${NAME}_legacy" 2>/dev/null || true
-    tmux kill-server 2>/dev/null || true
+    tmux kill-session -t "julia_${NAME}_env" 2>/dev/null || true
+    tmux kill-session -t "julia_${NAME}_deaf" 2>/dev/null || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -158,11 +159,12 @@ test_launch() {
 test_caller_environment() {
     echo "TEST: a session gets the caller's JULIA* variables, not the tmux server's"
     local name="${NAME}_env" out rc
-    tmux set-environment -g JULIA_JLS_STALE from-server
+    tmux set-environment -g JULIA_JLS_STALE "from-server="  # a trailing = must survive
     tmux set-environment -g JULIA_JLS_BOTH from-server
     # Stands for a shell startup file that sets a variable the caller does not have.
     tmux set-option -g default-command "env JULIA_JLS_RC=from-rc /bin/sh"
-    out=$(cd "$WORK" && JULIA_JLS_BOTH="it's \$HOME; from caller" "$JLS" launch --name "$name" --timeout 300 < /dev/null 2>&1)
+    mkdir -p "$WORK/marker-path"
+    out=$(cd "$WORK" && PATH="$PATH:$WORK/marker-path" JULIA_JLS_BOTH="it's \$HOME; from caller" "$JLS" launch --name "$name" --timeout 300 < /dev/null 2>&1)
     rc=$?
     assert_eq "launch exits 0" 0 "$rc"
     out=$("$JLS" eval "$name" 'print(get(ENV, "JULIA_JLS_BOTH", "unset"))' 2>&1)
@@ -171,6 +173,8 @@ test_caller_environment() {
     assert_eq "the server's leftover is removed" "unset" "$out"
     out=$("$JLS" eval "$name" 'print(get(ENV, "JULIA_JLS_RC", "unset"))' 2>&1)
     assert_eq "a startup file's variable survives" "from-rc" "$out"
+    out=$("$JLS" eval "$name" 'print(last(split(ENV["PATH"], ":")))' 2>&1)
+    assert_eq "the caller's PATH is used" "$WORK/marker-path" "$out"
     "$JLS" kill "$name" > /dev/null 2>&1
     tmux set-option -g -u default-command
     tmux set-environment -g -u JULIA_JLS_STALE
@@ -187,19 +191,22 @@ test_launch_repairs_deaf_julia() {
     julia=$(command -v julia)
     mkdir -p "$WORK/bin"
     # A julia that really does ignore SIGINT at startup, as after Julia's startup race.
-    echo 'ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), 2, Ptr{Cvoid}(1))' > "$WORK/bin/deaf.jl"
+    printf 'ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), 2, Ptr{Cvoid}(1))\ntouch("%s/bin/was_deaf")\n' "$WORK" > "$WORK/bin/deaf.jl"
     printf '#!/bin/sh\nexec "%s" -L "%s/bin/deaf.jl" "$@"\n' "$julia" "$WORK" > "$WORK/bin/julia"
     chmod +x "$WORK/bin/julia"
     out=$(cd "$WORK" && PATH="$WORK/bin:$PATH" "$JLS" launch --name "$name" --timeout 300 < /dev/null 2>&1)
     rc=$?
     assert_eq "launch exits 0" 0 "$rc"
     assert_not_contains "no warning" "ignores interrupts" "$out"
+    assert_eq "Julia did start with SIGINT ignored" yes "$([[ -f "$WORK/bin/was_deaf" ]] && echo yes)"
     "$JLS" eval "$name" 'sleep(60)' > "$WORK/deaf.txt" 2>&1 &
     local pid=$!
     sleep 5
     "$JLS" send "$name" interrupt > /dev/null
     wait $pid
     assert_eq "the session can be interrupted" 2 "$?"
+    assert_contains "by the interrupt" "InterruptException" "$(cat "$WORK/deaf.txt")"
+    assert_eq "and survives it" "2" "$("$JLS" eval "$name" '1 + 1' 2>&1)"
     "$JLS" kill "$name" > /dev/null 2>&1
 }
 

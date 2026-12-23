@@ -284,11 +284,12 @@ _write_env_launcher() {
     # A new tmux pane otherwise gets those of whoever started the tmux server. A variable
     # the caller lacks is removed only if it still has the server's value, so one set by
     # the pane's shell startup files survives.
-    local file="$1/with_env.sh" name value
+    local file="$1/with_env.sh" line name value
     (
         umask 077
         {
-            while IFS='=' read -r name value; do
+            while IFS= read -r line; do
+                name=${line%%=*} value=${line#*=}
                 [[ "$name" =~ ^JULIA[A-Za-z0-9_]*$ && -z "${!name+x}" ]] || continue
                 printf '[ "${%s-}" = %s ] && unset %s\n' "$name" "$(_sh_quote "$value")" "$name"
             done < <(tmux show-environment -g 2>/dev/null)
@@ -341,6 +342,21 @@ function sigint_ignored()
         action[1] == 1  # SIG_IGN
 end
 
+# What dladdr reports about an address (Dl_info).
+struct DlInfo
+    fname::Cstring
+    fbase::Ptr{Cvoid}
+    sname::Cstring
+    saddr::Ptr{Cvoid}
+end
+
+# Whether `address` is the start of the function `name`.
+function is_function(address::Ptr{Cvoid}, name::String)
+    info = Ref{DlInfo}()
+    ccall(:dladdr, Cint, (Ptr{Cvoid}, Ref{DlInfo}), address, info) != 0 &&
+        info[].saddr == address && unsafe_string(info[].sname) == name
+end
+
 # Put Julia's own SIGINT handler back. It is not exported, so find it in libjulia-internal
 # by its distance from a function that is. Returns false if that is not possible.
 function restore_sigint_handler()
@@ -354,6 +370,8 @@ function restore_sigint_handler()
         end
         exported = lib.dlsym(lib.dlopen(path), :ijl_exit_on_sigint)
         handler = exported + (address["_sigint_handler"] - address["_ijl_exit_on_sigint"])
+        # A wrong address would crash Julia at the next Ctrl+C.
+        is_function(handler, "sigint_handler") || return false
         ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), 2, handler)
         return true
     catch

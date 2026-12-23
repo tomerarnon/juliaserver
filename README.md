@@ -206,7 +206,7 @@ Named sessions (`--name`) replace the deterministic name entirely — the projec
 
 ### Environment
 
-Julia in a new session gets the `PATH` and `JULIA*` variables of the `jls launch` caller, not those of whoever started the tmux server.
+Julia in a new session gets the `PATH` and `JULIA*` variables of the `jls launch` caller, not those of whoever started the tmux server. A variable that only your shell startup files set is kept. `julia` is found on `PATH`, so a shell alias or function named `julia` is not used.
 
 ### Interrupts on macOS
 
